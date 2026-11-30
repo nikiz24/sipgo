@@ -2,6 +2,7 @@ package sip
 
 import (
 	"errors"
+	"io"
 	"net"
 	"os"
 	"testing"
@@ -162,5 +163,51 @@ func requireDeadlineExceeded(t *testing.T, err error) {
 	var netErr net.Error
 	if !errors.Is(err, os.ErrDeadlineExceeded) && !(errors.As(err, &netErr) && netErr.Timeout()) {
 		t.Fatalf("expected a deadline error, got %v", err)
+	}
+}
+
+type reentrantWriteMessage struct {
+	Message
+	onMarshal func()
+}
+
+func (m *reentrantWriteMessage) StringWrite(w io.StringWriter) {
+	m.onMarshal()
+	m.Message.StringWrite(w)
+}
+
+func TestStreamWriteMsgMarshalsOutsideWriteLock(t *testing.T) {
+	for _, network := range []string{"tcp", "ws"} {
+		t.Run(network, func(t *testing.T) {
+			local, peer := net.Pipe()
+			defer local.Close()
+			defer peer.Close()
+			go io.Copy(io.Discard, peer)
+
+			var conn interface {
+				Write([]byte) (int, error)
+				WriteMsg(Message) error
+			}
+			switch network {
+			case "tcp":
+				conn = (&TransportTCP{}).newConnection(local, 1)
+			case "ws":
+				conn = (&TransportWS{}).newConnection(local, 1, false)
+			}
+			msg := &reentrantWriteMessage{
+				Message:   NewResponse(200, "OK"),
+				onMarshal: func() { _, _ = conn.Write([]byte("\r\n")) },
+			}
+			done := make(chan error, 1)
+			go func() { done <- conn.WriteMsg(msg) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("custom marshaler blocked writing to the same connection")
+			}
+		})
 	}
 }

@@ -22,6 +22,13 @@ type Connection interface {
 	Close() error
 }
 
+// writeAbortState lets the pool skip streams retired after a failed write.
+type writeAbortState interface {
+	isWriteAborted() bool
+}
+
+const poolBorrowAttempts = 2
+
 var bufPool = sync.Pool{
 	New: func() interface{} {
 		// The Pool's New function should generally only return pointer
@@ -58,8 +65,7 @@ func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByL
 	if laddr.Port > 0 || reuse {
 		// TODO: implement singleflight without  type conversion
 		laddrStr := laddr.String()
-		// We create or return existing
-		conn, err, _ := p.sf.Do(laddrStr+a, func() (any, error) {
+		reuseOrDial := func() (any, error) {
 			key := a
 			if reuseByLocalAddr && laddr.Port > 0 {
 				key = laddrStr
@@ -84,13 +90,20 @@ func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByL
 				p.m[c.LocalAddr().String()] = c
 			}
 			return c, nil
-		})
-		if err != nil {
-			return nil, err
 		}
-		c := conn.(Connection)
-		c.Ref(1)
-		return c, nil
+		// A shared result can retire while callers are acquiring their
+		// references. Retry acquisition once through the same singleflight key.
+		for range poolBorrowAttempts {
+			conn, err, _ := p.sf.Do(laddrStr+a, reuseOrDial)
+			if err != nil {
+				return nil, err
+			}
+			c := conn.(Connection)
+			if tryBorrowConnection(c) {
+				return c, nil
+			}
+		}
+		return nil, net.ErrClosed
 	}
 
 	// There is nothing here to block
@@ -125,26 +138,38 @@ func (p *ConnectionPool) Add(a string, c Connection) {
 
 // Getting connection pool increases reference
 // Make sure you TryClose after finish
-func (p *ConnectionPool) Get(a string) (c Connection) {
-	// p.RLock()
-	// c, exists := p.m[a]
-	// p.RUnlock()
-	// if !exists {
-	// 	return nil
-	// }
-	c = p.getUnref(a)
-	if c == nil {
-		return nil
+func (p *ConnectionPool) Get(a string) Connection {
+	for range poolBorrowAttempts {
+		c := p.getUnref(a)
+		if c == nil {
+			return nil
+		}
+		if tryBorrowConnection(c) {
+			return c
+		}
 	}
+	return nil
+}
+
+func tryBorrowConnection(c Connection) bool {
 	c.Ref(1)
-	return c
+	if connectionWriteAborted(c) {
+		_, _ = c.TryClose()
+		return false
+	}
+	return true
+}
+
+func connectionWriteAborted(c Connection) bool {
+	stream, ok := c.(writeAbortState)
+	return ok && stream.isWriteAborted()
 }
 
 func (p *ConnectionPool) getUnref(a string) (c Connection) {
 	p.mu.RLock()
 	c, exists := p.m[a]
 	p.mu.RUnlock()
-	if !exists {
+	if !exists || connectionWriteAborted(c) {
 		return nil
 	}
 	return c
