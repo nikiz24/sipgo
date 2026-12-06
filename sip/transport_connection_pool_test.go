@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"context"
 	"net"
 	"sync"
 	"testing"
@@ -87,7 +88,7 @@ func TestConnectionPoolRetirementDuringBorrow(t *testing.T) {
 						results <- result{conn: pool.Get(key)}
 						return
 					}
-					conn, err := pool.addSingleflight(raddr, Addr{}, true, false, dial)
+					conn, err := pool.addSingleflight(context.Background(), raddr, Addr{}, true, false, dial)
 					results <- result{conn: conn, err: err}
 				}()
 			}
@@ -138,7 +139,7 @@ func TestConnectionPoolRetirementRetryIsBounded(t *testing.T) {
 	pool := newConnectionPool()
 	raddr := Addr{IP: net.IPv4(127, 0, 0, 2), Port: 5060}
 	var dialed []*TCPConnection
-	conn, err := pool.addSingleflight(raddr, Addr{}, true, false, func() (Connection, error) {
+	conn, err := pool.addSingleflight(context.Background(), raddr, Addr{}, true, false, func() (Connection, error) {
 		c := poolTestConnection()
 		c.Ref(2) // caller and reader
 		c.writeAborted.Store(true)
@@ -222,6 +223,7 @@ func TestConnectionPoolSizeDuringConnectionCreation(t *testing.T) {
 		go func() {
 			defer writers.Done()
 			_, err := pool.addSingleflight(
+				context.Background(),
 				Addr{IP: net.ParseIP("127.0.0.2"), Port: 5000 + i},
 				Addr{}, false, false,
 				func() (Connection, error) { return poolTestConnection(), nil },
