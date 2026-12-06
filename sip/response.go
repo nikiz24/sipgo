@@ -21,6 +21,14 @@ type Response struct {
 	raddr Addr
 }
 
+// TCPConnectionID identifies the plain TCP stream associated with the response.
+func (res *Response) TCPConnectionID() uint64 {
+	if res.receivedTCP == nil {
+		return 0
+	}
+	return res.receivedTCP.connID
+}
+
 // NewResponse creates base structure of response.
 func NewResponse(
 	statusCode int,
@@ -259,6 +267,7 @@ func NewResponseFromRequest(
 
 	res.SetBody(body)
 	res.SetTransport(req.Transport())
+	res.receivedTCP = req.receivedTCP
 
 	// If raddr is present this is resolved remote addr based on via header, otherwise use connection based source addr
 	if req.raddr.IP != nil {
@@ -305,6 +314,7 @@ func cloneResponse(res *Response) *Response {
 	// newRes.SetPrevious(res.Previous())
 	newRes.SetTransport(res.Transport())
 	newRes.SetSource(res.Source())
+	newRes.receivedTCP = res.receivedTCP
 	newRes.SetDestination(res.Destination())
 
 	return newRes

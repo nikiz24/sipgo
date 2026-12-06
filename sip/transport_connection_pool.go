@@ -2,11 +2,11 @@ package sip
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net"
 	"sync"
-
-	"golang.org/x/sync/singleflight"
+	"time"
 )
 
 type Connection interface {
@@ -44,9 +44,86 @@ var bufPool = sync.Pool{
 // sockets can also index by local address. Obtain the live pool through TransportLayer.Pool.
 type ConnectionPool struct {
 	// TODO consider sync.Map way with atomic checks to reduce mutex contention
-	mu sync.RWMutex
-	m  map[string]Connection
-	sf singleflight.Group
+	mu      sync.RWMutex
+	m       map[string]Connection
+	flights map[string]*connectionDial
+	retired map[string]*TCPConnection
+}
+
+type connectionDial struct {
+	done chan struct{}
+	conn Connection
+	err  error
+}
+
+// TCPConnectionID reports the physical connection currently pooled for a peer
+// without borrowing a reference.
+func (p *ConnectionPool) TCPConnectionID(addr string) uint64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if conn, ok := p.m[addr].(*TCPConnection); ok && !conn.isWriteAborted() {
+		return conn.connID
+	}
+	return 0
+}
+
+// TCPWritePressure snapshots the pooled outgoing connection for an unbound
+// client. An active dial counts as one waiting writer. The caller supplies the
+// recovery window for a socket write that failed or took at least 100ms.
+// Looking up an unused peer creates no pool state and acquires no references.
+func (p *ConnectionPool) TCPWritePressure(addr string, slowSince time.Time) (writers int, slow bool) {
+	p.mu.RLock()
+	c, _ := p.m[addr].(*TCPConnection)
+	if c == nil || c.isWriteAborted() {
+		var unbound Addr
+		dialing := p.flights[unbound.String()+addr] != nil
+		p.mu.RUnlock()
+		if dialing {
+			return 1, false
+		}
+		return 0, false
+	}
+	p.mu.RUnlock()
+	return int(c.writers.Load()), c.lastSlowWrite.Load() > slowSince.UnixNano()
+}
+
+// The owner dials inline with its own context. Other callers wait for its
+// result or leave immediately when their own context ends. A surviving caller
+// can start a fresh dial if the owner's context expired.
+func (p *ConnectionPool) dialOnce(ctx context.Context, key string, dial func() (Connection, error)) (Connection, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		p.mu.Lock()
+		flight := p.flights[key]
+		if flight == nil {
+			if p.flights == nil {
+				p.flights = make(map[string]*connectionDial)
+			}
+			flight = &connectionDial{done: make(chan struct{}), err: net.ErrClosed}
+			p.flights[key] = flight
+			p.mu.Unlock()
+			defer func() {
+				p.mu.Lock()
+				delete(p.flights, key)
+				close(flight.done)
+				p.mu.Unlock()
+			}()
+			flight.conn, flight.err = dial()
+			return flight.conn, flight.err
+		}
+		p.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-flight.done:
+			if errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded) {
+				continue
+			}
+			return flight.conn, flight.err
+		}
+	}
 }
 
 func newConnectionPool() *ConnectionPool {
@@ -59,13 +136,12 @@ func (p *ConnectionPool) init() {
 	p.m = make(map[string]Connection)
 }
 
-func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByLocalAddr bool, do func() (Connection, error)) (Connection, error) {
+func (p *ConnectionPool) addSingleflight(ctx context.Context, raddr Addr, laddr Addr, reuse, reuseByLocalAddr bool, do func() (Connection, error)) (Connection, error) {
 	a := raddr.String()
 
 	if laddr.Port > 0 || reuse {
-		// TODO: implement singleflight without  type conversion
 		laddrStr := laddr.String()
-		reuseOrDial := func() (any, error) {
+		reuseOrDial := func() (Connection, error) {
 			key := a
 			if reuseByLocalAddr && laddr.Port > 0 {
 				key = laddrStr
@@ -94,11 +170,16 @@ func (p *ConnectionPool) addSingleflight(raddr Addr, laddr Addr, reuse, reuseByL
 		// A shared result can retire while callers are acquiring their
 		// references. Retry acquisition once through the same singleflight key.
 		for range poolBorrowAttempts {
-			conn, err, _ := p.sf.Do(laddrStr+a, reuseOrDial)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			c, err := p.dialOnce(ctx, laddrStr+a, reuseOrDial)
 			if err != nil {
 				return nil, err
 			}
-			c := conn.(Connection)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if tryBorrowConnection(c) {
 				return c, nil
 			}
@@ -153,7 +234,8 @@ func (p *ConnectionPool) Get(a string) Connection {
 
 func tryBorrowConnection(c Connection) bool {
 	c.Ref(1)
-	if connectionWriteAborted(c) {
+	tcp, plain := c.(*TCPConnection)
+	if connectionWriteAborted(c) || (plain && tcp.retiring.Load()) {
 		_, _ = c.TryClose()
 		return false
 	}
@@ -181,6 +263,9 @@ func (p *ConnectionPool) CloseAndDelete(c Connection, addr string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.deleteIfCurrentLocked(addr, c)
+	if old := p.retired[addr]; old != nil && old == c {
+		delete(p.retired, addr)
+	}
 	ref, _ := c.TryClose() // Be nice. Saves from double closing
 	if ref > 0 {
 		return c.Close()
@@ -233,6 +318,7 @@ func (p *ConnectionPool) Clear() error {
 	defer func() {
 		// Remove all
 		p.m = make(map[string]Connection)
+		p.retired = nil
 	}()
 
 	var werr error
@@ -240,6 +326,9 @@ func (p *ConnectionPool) Clear() error {
 		if c.Ref(0) <= 0 {
 			continue
 		}
+		werr = errors.Join(werr, c.Close())
+	}
+	for _, c := range p.retired {
 		werr = errors.Join(werr, c.Close())
 	}
 	return werr

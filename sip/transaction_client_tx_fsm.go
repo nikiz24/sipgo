@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"fmt"
 	"time"
 )
 
@@ -44,7 +45,7 @@ func (tx *ClientTx) inviteStateProcceeding(s fsmInput) fsmInput {
 	var spinfn fsmState
 	switch s {
 	case client_input_1xx:
-		tx.fsmState, spinfn = tx.inviteStateProcceeding, tx.actPassup
+		tx.fsmState, spinfn = tx.inviteStateProcceeding, tx.actInviteProceeding
 	case client_input_2xx:
 		tx.fsmState, spinfn = tx.inviteStateAccepted, tx.actPassupAccept
 	case client_input_300_plus:
@@ -53,8 +54,6 @@ func (tx *ClientTx) inviteStateProcceeding(s fsmInput) fsmInput {
 	// 	tx.fsmState, spinfn = tx.inviteStateProcceeding, tx.actCancelTimeout
 	// case client_input_canceled:
 	// 	tx.fsmState, spinfn = tx.inviteStateProcceeding, tx.actInviteCanceled
-	case client_input_timer_b:
-		tx.fsmState, spinfn = tx.inviteStateTerminated, tx.actTimeout
 	case client_input_transport_err:
 		tx.fsmState, spinfn = tx.inviteStateTerminated, tx.actTransErr
 	default:
@@ -250,13 +249,8 @@ func (tx *ClientTx) actProceeding() fsmInput {
 	return FsmInputNone
 }
 
-func (tx *ClientTx) actInviteProceeding() fsmInput {
-	// tx.Log().Debug("actInviteProceeding")
-
-	tx.fsmPassUp()
-
-	tx.mu.Lock()
-
+func (tx *ClientTx) stopInviteCallingTimersLocked() {
+	tx.inviteResponded = true
 	if tx.timer_a != nil {
 		tx.timer_a.Stop()
 		tx.timer_a = nil
@@ -265,28 +259,28 @@ func (tx *ClientTx) actInviteProceeding() fsmInput {
 		tx.timer_b.Stop()
 		tx.timer_b = nil
 	}
+}
 
+func (tx *ClientTx) actInviteProceeding() fsmInput {
+	tx.mu.Lock()
+	tx.stopInviteCallingTimersLocked()
 	tx.mu.Unlock()
-
+	tx.passInviteResponse(false)
 	return FsmInputNone
 }
 
 func (tx *ClientTx) actInviteFinal() fsmInput {
-
+	tx.mu.Lock()
+	tx.stopInviteCallingTimersLocked()
+	tx.mu.Unlock()
 	tx.ack()
-	tx.fsmPassUp()
+	tx.passInviteResponse(false)
 
 	tx.mu.Lock()
-
-	if tx.timer_a != nil {
-		tx.timer_a.Stop()
-		tx.timer_a = nil
+	if tx.closed {
+		tx.mu.Unlock()
+		return FsmInputNone
 	}
-	if tx.timer_b != nil {
-		tx.timer_b.Stop()
-		tx.timer_b = nil
-	}
-
 	tx.timer_d = time.AfterFunc(tx.timer_d_time, func() {
 		tx.spinFsm(client_input_timer_d)
 	})
@@ -380,6 +374,11 @@ func (tx *ClientTx) actTranErrNoDelete() fsmInput {
 }
 
 func (tx *ClientTx) actTimeout() fsmInput {
+	name := "Timer_B"
+	if !tx.origin.IsInvite() {
+		name = "Timer_F"
+	}
+	tx.fsmErr = fmt.Errorf("%s timed out. %w", name, ErrTransactionTimeout)
 	tx.stopTimerA()
 	return client_input_delete
 }
@@ -402,24 +401,65 @@ func (tx *ClientTx) actPassupDelete() fsmInput {
 }
 
 func (tx *ClientTx) actPassupAccept() fsmInput {
-	tx.fsmPassUp()
-
 	tx.mu.Lock()
-	if tx.timer_a != nil {
-		tx.timer_a.Stop()
-		tx.timer_a = nil
+	if tx.closed {
+		tx.mu.Unlock()
+		return FsmInputNone
 	}
-	if tx.timer_b != nil {
-		tx.timer_b.Stop()
-		tx.timer_b = nil
-	}
-
-	tx.timer_m = time.AfterFunc(Timer_M, func() {
-		tx.spinFsm(client_input_timer_m)
-	})
+	tx.stopInviteCallingTimersLocked()
+	tx.timer_m = time.AfterFunc(Timer_M, func() { tx.spinFsm(client_input_timer_m) })
 	tx.mu.Unlock()
-
+	tx.passInviteResponse(true)
 	return FsmInputNone
+}
+
+// Transport dispatch already owns a worker per response. Let that worker wait
+// for its turn to deliver without blocking later FSM inputs. A negative final
+// still reaches the TU before reliable transport's zero-duration Timer D.
+func (tx *ClientTx) passInviteResponse(accepted bool) {
+	res := tx.fsmResp
+	previous := tx.inviteDeliveryTail
+	if previous == nil {
+		select {
+		case tx.responses <- res:
+			return
+		default:
+		}
+	}
+	delivered := make(chan struct{})
+	tx.mu.Lock()
+	if tx.closed {
+		tx.mu.Unlock()
+		return
+	}
+	if tx.inviteDeliveryStop == nil {
+		tx.inviteDeliveryStop = make(chan struct{})
+	}
+	stop := tx.inviteDeliveryStop
+	var fallback chan *Response
+	if accepted {
+		fallback = make(chan *Response, 1)
+		tx.acceptedFallback = fallback
+		tx.acceptedHandoff = delivered
+	}
+	tx.mu.Unlock()
+	tx.inviteDeliveryTail = delivered
+	tx.fsmMu.Unlock()
+	if previous != nil {
+		<-previous
+	}
+	select {
+	case tx.responses <- res:
+	case <-stop:
+		if fallback != nil {
+			fallback <- res
+		}
+	}
+	close(delivered)
+	tx.fsmMu.Lock()
+	if tx.inviteDeliveryTail == delivered {
+		tx.inviteDeliveryTail = nil
+	}
 }
 
 func (tx *ClientTx) actDelete() fsmInput {
@@ -463,6 +503,9 @@ func (tx *ClientTx) passUpRetransmission() {
 	// Only hook based should handle retransmission
 	tx.mu.Lock()
 	onResp := tx.onRetransmission
+	if onResp == nil && !tx.closed {
+		tx.pendingRetransmissions = append(tx.pendingRetransmissions, lastResp)
+	}
 	tx.mu.Unlock()
 
 	// To consider: passing via hook can be better to avoid deadlock

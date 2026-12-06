@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 )
 
@@ -330,10 +331,10 @@ func (txl *TransactionLayer) handleResponse(res *Response) error {
 func (txl *TransactionLayer) Request(ctx context.Context, req *Request) (*ClientTx, error) {
 	tx, err := txl.NewClientTransaction(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, requestWriteError(false, err)
 	}
 
-	if err := tx.Init(); err != nil {
+	if err := tx.InitContext(ctx); err != nil {
 		tx.Terminate()
 		return nil, err
 	}
@@ -358,7 +359,18 @@ func (txl *TransactionLayer) NewClientTransaction(ctx context.Context, req *Requ
 }
 
 func (txl *TransactionLayer) clientTxRequest(ctx context.Context, req *Request, key string) (*ClientTx, error) {
+	trace := requestWriteTrace(ctx)
+	var started time.Time
+	if trace != nil {
+		trace.Stage, started = "connection", time.Now()
+	}
 	conn, err := txl.tpl.ClientRequestConnection(ctx, req)
+	if trace != nil {
+		trace.Connection = time.Since(started)
+		if err == nil {
+			trace.Stage = "transaction"
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("client transcation failed to request connection: %w", err)
 	}
@@ -375,6 +387,14 @@ func (txl *TransactionLayer) clientTxRequest(ctx context.Context, req *Request, 
 	txl.clientTransactions.items[key] = tx
 	tx.OnTerminate(txl.clientTxTerminate)
 	txl.clientTransactions.unlock()
+	if trace != nil && strings.EqualFold(req.Transport(), "TCP") {
+		if tcp, ok := conn.(*TCPConnection); ok {
+			trace.ConnID = tcp.connID
+			if trace.OnConnectionBound != nil {
+				trace.OnConnectionBound(tcp.connID, tcp.LocalAddr().String(), tcp.RemoteAddr().String())
+			}
+		}
+	}
 	return tx, nil
 }
 

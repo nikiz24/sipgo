@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"time"
@@ -16,7 +17,17 @@ type ClientTx struct {
 	timer_d      *time.Timer
 	timer_m      *time.Timer
 
-	onRetransmission FnTxResponse
+	onRetransmission       FnTxResponse
+	pendingRetransmissions []*Response
+
+	// Protected by fsmMu. Ordered handoffs let a busy TU receive provisional
+	// responses without holding the INVITE state machine or its timers.
+	inviteDeliveryTail chan struct{}
+	// The remaining fields are protected by mu.
+	inviteDeliveryStop chan struct{}
+	inviteResponded    bool
+	acceptedFallback   chan *Response
+	acceptedHandoff    chan struct{}
 }
 
 func NewClientTx(key string, origin *Request, conn Connection, logger *slog.Logger) *ClientTx {
@@ -29,50 +40,53 @@ func NewClientTx(key string, origin *Request, conn Connection, logger *slog.Logg
 	tx.done = make(chan struct{})
 	tx.log = logger
 
-	tx.origin = origin // TODO:Due to subsequent request like ack we need to use clone to avoid races
+	if !IsReliable(origin.Transport()) {
+		tx.timer_d_time = Timer_D
+		if !origin.IsInvite() {
+			tx.timer_d_time = Timer_K
+		}
+	}
+	tx.origin = origin
+	tx.initFSM() // The transaction layer can match a response as soon as it publishes this tx.
 	return tx
 }
 
 func (tx *ClientTx) Init() error {
-	tx.initFSM()
+	return tx.InitContext(context.Background())
+}
 
-	if err := tx.conn.WriteMsg(tx.origin); err != nil {
+func (tx *ClientTx) InitContext(ctx context.Context) error {
+	var err error
+	if ctx.Err() != nil {
+		err = requestWriteError(false, ctx.Err())
+	} else if conn, ok := tx.conn.(interface {
+		WriteMsgContext(context.Context, Message) error
+	}); ok {
+		err = conn.WriteMsgContext(ctx, tx.origin)
+	} else if cause := tx.conn.WriteMsg(tx.origin); cause != nil {
+		err = requestWriteError(true, cause)
+	}
+	if err != nil {
 		e := fmt.Errorf("fail to write request on init req=%q: %w", tx.origin.StartLine(), err)
 		return wrapTransportError(e)
 	}
 
-	reliable := IsReliable(tx.origin.Transport())
-	if reliable {
-		tx.mu.Lock()
-		tx.timer_d_time = 0
-		tx.mu.Unlock()
-	} else {
-		// RFC 3261 valueWrite- 17.1.1.2.
-		// If an unreliable transport is being used, the client transaction MUST start timer A with a value of T1.
-		// If a reliable transport is being used, the client transaction SHOULD NOT
-		// start timer A (Timer A controls request retransmissions).
-		// Timer A - retransmission
-
-		tx.mu.Lock()
-		tx.timer_a_time = Timer_A
-
-		tx.timer_a = time.AfterFunc(tx.timer_a_time, func() {
-			tx.spinFsm(client_input_timer_a)
-		})
-		// Completed waits for Timer D on INVITE and Timer K on non-INVITE.
-		if tx.origin.IsInvite() {
-			tx.timer_d_time = Timer_D
-		} else {
-			tx.timer_d_time = Timer_K
-		}
-		tx.mu.Unlock()
-	}
-
-	// Timer B - timeout
+	// Responses can arrive on a reused socket before the initial Write returns.
+	// Never restart INVITE Calling timers after a response changed the state.
 	tx.mu.Lock()
-	tx.timer_b = time.AfterFunc(Timer_B, func() {
-		tx.spinFsmWithError(client_input_timer_b, fmt.Errorf("Timer_B timed out. %w", ErrTransactionTimeout))
-	})
+	if tx.closed || (tx.origin.IsInvite() && tx.inviteResponded) {
+		tx.mu.Unlock()
+		return nil
+	}
+	retransmit, timeout := Timer_A, Timer_B
+	if !tx.origin.IsInvite() {
+		retransmit, timeout = Timer_E, Timer_F
+	}
+	if !IsReliable(tx.origin.Transport()) {
+		tx.timer_a_time = retransmit
+		tx.timer_a = time.AfterFunc(tx.timer_a_time, func() { tx.spinFsm(client_input_timer_a) })
+	}
+	tx.timer_b = time.AfterFunc(timeout, func() { tx.spinFsm(client_input_timer_b) })
 	tx.mu.Unlock()
 	tx.log.Debug("Client transaction initialized", "tx", tx.Key())
 	return nil
@@ -88,6 +102,16 @@ func (tx *ClientTx) initFSM() {
 }
 
 func (tx *ClientTx) Responses() <-chan *Response {
+	select {
+	case <-tx.done:
+		tx.mu.Lock()
+		fallback := tx.acceptedFallback
+		tx.mu.Unlock()
+		if fallback != nil {
+			return fallback
+		}
+	default:
+	}
 	return tx.responses
 }
 
@@ -98,7 +122,12 @@ func (tx *ClientTx) OnRetransmission(f FnTxResponse) bool {
 		return false
 	}
 	tx.registerOnResponse(f)
+	pending := tx.pendingRetransmissions
+	tx.pendingRetransmissions = nil
 	tx.mu.Unlock()
+	for _, response := range pending {
+		f(response)
+	}
 	return true
 }
 
@@ -155,7 +184,15 @@ func (tx *ClientTx) Receive(res *Response) {
 	}
 	// }
 
-	tx.spinFsmWithResponse(input, res)
+	tx.fsmMu.Lock()
+	tx.mu.Lock()
+	closed := tx.closed
+	tx.mu.Unlock()
+	if !closed {
+		tx.fsmResp = res
+		tx.spinFsmUnsafe(input)
+	}
+	tx.fsmMu.Unlock()
 }
 
 func (tx *ClientTx) Connection() Connection {
@@ -232,7 +269,20 @@ func (tx *ClientTx) delete(err error) bool {
 	}
 	tx.closed = true
 
+	if tx.inviteDeliveryStop != nil {
+		close(tx.inviteDeliveryStop)
+	}
+	if tx.acceptedHandoff != nil {
+		// The handoff publishes an unclaimed first final before Done is visible.
+		// It requires neither transaction lock while the TU is unavailable.
+		<-tx.acceptedHandoff
+	}
 	close(tx.done)
+	tx.pendingRetransmissions = nil
+	if tx.timer_m != nil {
+		tx.timer_m.Stop()
+		tx.timer_m = nil
+	}
 	onterm := tx.onTerminate
 
 	if tx.timer_a != nil {
@@ -250,7 +300,7 @@ func (tx *ClientTx) delete(err error) bool {
 	tx.mu.Unlock()
 	// Maybe there is better way
 	if onterm != nil {
-		tx.onTerminate(tx.key, err)
+		onterm(tx.key, err)
 	}
 
 	if _, err := tx.conn.TryClose(); err != nil {

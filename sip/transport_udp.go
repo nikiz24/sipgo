@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"sync"
+	"time"
 )
 
 var (
@@ -93,7 +95,7 @@ func (t *TransportUDP) createConnection(ctx context.Context, laddr Addr, raddr A
 	}
 	addr := raddr.String()
 
-	conn, err := t.pool.addSingleflight(raddr, laddr, t.connectionReuse, true, func() (Connection, error) {
+	conn, err := t.pool.addSingleflight(ctx, raddr, laddr, t.connectionReuse, true, func() (Connection, error) {
 		udpconn, err := lc.ListenPacket(ctx, protocol, laddrStr)
 		if err != nil {
 			return nil, err
@@ -241,6 +243,7 @@ func (t *TransportUDP) parseAndHandle(data []byte, src string, handler MessageHa
 }
 
 type UDPConnection struct {
+	writeMu    socketWriteGate
 	PacketConn net.PacketConn
 	PacketAddr string // For faster matching
 	Listener   bool
@@ -312,16 +315,36 @@ func (c *UDPConnection) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	return n, addr, err
 }
 
-func (c *UDPConnection) WriteTo(b []byte, addr net.Addr) (n int, err error) {
+func (c *UDPConnection) WriteTo(b []byte, addr net.Addr) (int, error) {
+	return c.writeToContext(context.Background(), b, addr)
+}
+
+func (c *UDPConnection) writeToContext(ctx context.Context, b []byte, addr net.Addr) (n int, err error) {
+	if err := c.writeMu.acquire(ctx); err != nil {
+		return 0, requestWriteError(false, err)
+	}
+	defer c.writeMu.release()
+	cleanup, err := setRequestWriteDeadline(ctx, c.PacketConn, time.Time{})
+	if err != nil {
+		return 0, requestWriteError(false, err)
+	}
+	defer cleanup()
 	// Some debug hook. TODO move to proper way
 	n, err = c.PacketConn.WriteTo(b, addr)
 	if SIPDebug && err == nil {
 		logSIPWrite("UDP", c.PacketConn.LocalAddr().String(), addr.String(), b[:n])
 	}
+	if err != nil {
+		err = requestWriteError(n > 0, err)
+	}
 	return n, err
 }
 
 func (c *UDPConnection) WriteMsg(msg Message) error {
+	return c.WriteMsgContext(context.Background(), msg)
+}
+
+func (c *UDPConnection) WriteMsgContext(ctx context.Context, msg Message) error {
 	buf := bufPool.Get().(*bytes.Buffer)
 	defer bufPool.Put(buf)
 	buf.Reset()
@@ -329,7 +352,7 @@ func (c *UDPConnection) WriteMsg(msg Message) error {
 	data := buf.Bytes()
 
 	if len(data) > UDPMTUSize-200 {
-		return ErrUDPMTUCongestion
+		return requestWriteError(false, ErrUDPMTUCongestion)
 	}
 
 	var n int
@@ -340,7 +363,7 @@ func (c *UDPConnection) WriteMsg(msg Message) error {
 		// Do fallback
 		host, port, err := ParseAddr(msg.Destination())
 		if err != nil {
-			return err
+			return requestWriteError(false, err)
 		}
 		a.IP = net.ParseIP(host)
 		a.Port = port
@@ -355,17 +378,17 @@ func (c *UDPConnection) WriteMsg(msg Message) error {
 		raddr.Port = DefaultUdpPort
 	}
 
-	n, err = c.WriteTo(data, &raddr)
+	n, err = c.writeToContext(ctx, data, &raddr)
 	if err != nil {
 		return fmt.Errorf("udp conn %s err. %w", c.PacketConn.LocalAddr().String(), err)
 	}
 
 	if n == 0 {
-		return fmt.Errorf("wrote 0 bytes")
+		return requestWriteError(false, errors.New("wrote 0 bytes"))
 	}
 
 	if n != len(data) {
-		return fmt.Errorf("fail to write full message")
+		return requestWriteError(true, io.ErrShortWrite)
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package sip
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +36,13 @@ type TransportTCP struct {
 	// value disables the timeout.
 	WriteTimeout time.Duration
 
+	// PriorityWrites enables bounded priority queues on outgoing plain TCP.
+	PriorityWrites bool
+	// AllowRetirement tracks physical ownership and permits graceful retirement.
+	AllowRetirement bool
+	// UserTimeoutMS is the optional Linux TCP_USER_TIMEOUT for outgoing sockets.
+	UserTimeoutMS int
+
 	pool *ConnectionPool
 
 	DialerCreate func(laddr net.Addr) net.Dialer
@@ -42,9 +50,12 @@ type TransportTCP struct {
 	onConnClose func(conn Connection)
 }
 
+var nextTCPConnID atomic.Uint64
+
 func (t *TransportTCP) newConnection(conn net.Conn, refcount int) *TCPConnection {
 	return &TCPConnection{
 		Conn:         conn,
+		connID:       nextTCPConnID.Add(1),
 		readTimeout:  t.ReadTimeout,
 		writeTimeout: t.WriteTimeout,
 		refcount:     refcount,
@@ -107,7 +118,7 @@ func (t *TransportTCP) CreateConnection(ctx context.Context, laddr Addr, raddr A
 	// 	return nil, err
 	// }
 	// We do singleflight if laddr is required or connection reuse
-	conn, err := t.pool.addSingleflight(raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
+	conn, err := t.pool.addSingleflight(ctx, raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
 		var tladdr *net.TCPAddr = nil
 		if laddr.IP != nil {
 			tladdr = &net.TCPAddr{
@@ -125,6 +136,9 @@ func (t *TransportTCP) CreateConnection(ctx context.Context, laddr Addr, raddr A
 		t.log.Debug("Dialing new connection", "raddr", addr)
 
 		d := t.DialerCreate(tladdr)
+		if t.UserTimeoutMS > 0 {
+			setTCPUserTimeout(&d, t.UserTimeoutMS)
+		}
 
 		conn, err := d.DialContext(ctx, "tcp", addr)
 		if err != nil {
@@ -141,6 +155,12 @@ func (t *TransportTCP) CreateConnection(ctx context.Context, laddr Addr, raddr A
 
 		t.log.Debug("New connection", "raddr", raddr)
 		c := t.newConnection(conn, 2+TransportIdleConnection) // 1 returning + 1 reading + Idle
+		if t.AllowRetirement {
+			c.owner = t
+		}
+		if t.PriorityWrites {
+			c.priorityWriteMu = &tcpPriorityWriteGate{}
+		}
 
 		go t.readConnection(c, c.LocalAddr().String(), c.RemoteAddr().String(), handler)
 		return c, nil
@@ -166,6 +186,18 @@ func (t *TransportTCP) initConnection(conn net.Conn, raddr string, handler Messa
 
 // This should performe better to avoid any interface allocation
 func (t *TransportTCP) readConnection(conn *TCPConnection, laddr string, raddr string, handler MessageHandler) {
+	if conn.owner != nil {
+		dispatch := handler
+		handler = func(msg Message) {
+			switch m := msg.(type) {
+			case *Request:
+				m.receivedTCP = conn
+			case *Response:
+				m.receivedTCP = conn
+			}
+			dispatch(msg)
+		}
+	}
 	buf := make([]byte, TransportBufferReadSize)
 	defer func() {
 		if err := t.pool.CloseAndDelete(conn, raddr); err != nil {
@@ -226,7 +258,11 @@ func (t *TransportTCP) readConnection(conn *TCPConnection, laddr string, raddr s
 				t.log.Debug("Keep alive CRLF received")
 				if datalen == 4 {
 					// 2 CRLF is ping
-					if _, err := conn.Write(data[:2]); err != nil {
+					if _, err := conn.writeContext(context.Background(), data[:2], true); err != nil {
+						if errors.Is(err, ErrWriteQueueFull) || errors.Is(err, ErrWriteQueueTimeout) {
+							t.log.Debug("TCP keepalive pong expired in write queue", "error", err)
+							continue
+						}
 						t.log.Error("Failed to pong keep alive", "error", err)
 						return
 					}
@@ -264,15 +300,23 @@ func (t *TransportTCP) parseStream(par *ParserStream, data []byte, src string, h
 
 type TCPConnection struct {
 	net.Conn
+	connID uint64
+	owner  *TransportTCP
 
 	readTimeout  time.Duration
 	writeTimeout time.Duration
 
-	writeMu      sync.Mutex
-	writeAborted atomic.Bool
+	writeMu         socketWriteGate
+	priorityWriteMu *tcpPriorityWriteGate
+	writeAborted    atomic.Bool
+	writers         atomic.Int32 // Includes the socket writer and callers waiting for its gate.
+	lastSlowWrite   atomic.Int64 // Unix nanoseconds, only for this physical connection.
 
-	mu       sync.RWMutex
-	refcount int
+	mu        sync.RWMutex
+	refcount  int
+	retiring  atomic.Bool
+	idleBase  int
+	idleClose *time.Timer
 }
 
 func (c *TCPConnection) isWriteAborted() bool {
@@ -282,6 +326,9 @@ func (c *TCPConnection) isWriteAborted() bool {
 func (c *TCPConnection) Ref(i int) int {
 	c.mu.Lock()
 	c.refcount += i
+	if i > 0 {
+		c.cancelRetiredCloseLocked()
+	}
 	ref := c.refcount
 	c.mu.Unlock()
 	DefaultLogger().Debug("TCP reference increment", "ip", c.LocalAddr().String(), "dst", c.RemoteAddr().String(), "ref", ref)
@@ -291,8 +338,15 @@ func (c *TCPConnection) Ref(i int) int {
 func (c *TCPConnection) Close() error {
 	c.mu.Lock()
 	c.refcount = 0
+	if c.idleClose != nil {
+		c.idleClose.Stop()
+		c.idleClose = nil
+	}
+	// A pool shutdown can precede the reader's final TryClose.
+	// The closed stream can no longer be borrowed for another transaction.
+	alreadyClosed := c.writeAborted.Swap(true)
 	c.mu.Unlock()
-	if c.isWriteAborted() {
+	if alreadyClosed {
 		return nil
 	}
 	DefaultLogger().Debug("TCP doing hard close", "ip", c.LocalAddr().String(), "dst", c.RemoteAddr().String(), "ref", 0)
@@ -307,6 +361,7 @@ func (c *TCPConnection) TryClose() (int, error) {
 	}
 	c.refcount--
 	ref := c.refcount
+	c.scheduleRetiredCloseLocked()
 	c.mu.Unlock()
 	DefaultLogger().Debug("TCP reference decrement", "ip", c.LocalAddr().String(), "dst", c.RemoteAddr().String(), "ref", ref)
 	if ref > 0 {
@@ -341,15 +396,19 @@ func (c *TCPConnection) Read(b []byte) (n int, err error) {
 }
 
 func (c *TCPConnection) Write(b []byte) (int, error) {
+	return c.writeContext(context.Background(), b, false)
+}
+
+func (c *TCPConnection) writeContext(ctx context.Context, b []byte, high bool) (int, error) {
 	if c.isWriteAborted() {
-		return 0, net.ErrClosed
+		return 0, requestWriteError(false, net.ErrClosed)
 	}
 
 	var deadline time.Time
 	if c.writeTimeout > 0 {
 		deadline = time.Now().Add(c.writeTimeout)
 	}
-	n, err := c.writeSocket(b, deadline)
+	n, err := c.writeSocketContext(ctx, b, deadline, high)
 	if SIPDebug && n > 0 {
 		logSIPWrite("TCP", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b[:n])
 	}
@@ -357,23 +416,63 @@ func (c *TCPConnection) Write(b []byte) (int, error) {
 }
 
 func (c *TCPConnection) writeSocket(b []byte, deadline time.Time) (int, error) {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	return c.writeSocketContext(context.Background(), b, deadline, false)
+}
+
+func (c *TCPConnection) writeSocketContext(ctx context.Context, b []byte, deadline time.Time, high bool) (int, error) {
+	c.writers.Add(1)
+	defer c.writers.Add(-1)
+	trace := requestWriteTrace(ctx)
+	var queued time.Time
+	if trace != nil {
+		trace.LocalAddr, trace.RemoteAddr = c.LocalAddr().String(), c.RemoteAddr().String()
+		trace.Stage, queued = "write_queue", time.Now()
+	}
+	var err error
+	if c.priorityWriteMu != nil {
+		queueDeadline := deadline
+		if trace != nil && trace.QueueTimeout > 0 && !high {
+			limit := queued.Add(trace.QueueTimeout)
+			if deadline.IsZero() || limit.Before(deadline) {
+				queueDeadline = limit
+			}
+		}
+		err = c.priorityWriteMu.acquire(ctx, high, queueDeadline)
+	} else {
+		err = c.writeMu.acquire(ctx)
+	}
+	if trace != nil {
+		trace.Queue = time.Since(queued)
+	}
+	if err != nil {
+		return 0, requestWriteError(false, err)
+	}
+	if c.priorityWriteMu != nil {
+		defer c.priorityWriteMu.release()
+	} else {
+		defer c.writeMu.release()
+	}
 	if c.isWriteAborted() {
-		return 0, net.ErrClosed
+		return 0, requestWriteError(false, net.ErrClosed)
 	}
-
-	if !deadline.IsZero() {
-		// An expired writer must leave the stream and its deadline untouched.
-		if time.Until(deadline) <= 0 {
-			return 0, os.ErrDeadlineExceeded
-		}
-		if err := c.Conn.SetWriteDeadline(deadline); err != nil {
-			return 0, err
-		}
+	if trace != nil {
+		trace.Stage = "socket_write"
 	}
+	cleanup, err := setRequestWriteDeadline(ctx, c.Conn, deadline)
+	if err != nil {
+		return 0, requestWriteError(false, err)
+	}
+	defer cleanup()
 
+	started := time.Now()
 	n, err := c.Conn.Write(b)
+	elapsed := time.Since(started)
+	if elapsed >= 100*time.Millisecond || err != nil {
+		c.lastSlowWrite.Store(time.Now().UnixNano())
+	}
+	if trace != nil {
+		trace.BytesWritten, trace.Socket = n, elapsed
+	}
 	if err == nil && n != len(b) {
 		err = io.ErrShortWrite
 	}
@@ -381,35 +480,50 @@ func (c *TCPConnection) writeSocket(b []byte, deadline time.Time) (int, error) {
 		// Only a known plaintext socket can safely reuse a timed-out write
 		// that made no progress. TLS may have written part of a record.
 		if _, plainTCP := c.Conn.(*net.TCPConn); plainTCP && n == 0 && errors.Is(err, os.ErrDeadlineExceeded) {
-			return n, err
+			return n, requestWriteError(false, err)
 		}
 		// A failed write can leave an incomplete SIP message in the stream.
 		c.writeAborted.Store(true)
 		abortStreamWrite(c.Conn)
+		_, secure := c.Conn.(*tls.Conn)
+		err = requestWriteError(n > 0 || secure, err)
 	}
 	return n, err
 }
 
 func (c *TCPConnection) WriteMsg(msg Message) error {
+	return c.WriteMsgContext(context.Background(), msg)
+}
+
+func (c *TCPConnection) WriteMsgContext(ctx context.Context, msg Message) error {
 	if c.isWriteAborted() {
-		return fmt.Errorf("conn %s write err=%w", c.RemoteAddr().String(), net.ErrClosed)
+		return fmt.Errorf("conn %s write err=%w", c.RemoteAddr().String(), requestWriteError(false, net.ErrClosed))
 	}
 	var b []byte
+	var high bool
 	if msg != nil {
 		buf := bufPool.Get().(*bytes.Buffer)
 		defer bufPool.Put(buf)
 		buf.Reset()
 		msg.StringWrite(buf)
 		b = buf.Bytes()
+		if c.priorityWriteMu != nil {
+			if seq := msg.CSeq(); seq != nil {
+				switch seq.MethodName {
+				case ACK, BYE, CANCEL, PRACK:
+					high = true
+				}
+			}
+		}
 	}
 
-	n, err := c.Write(b)
+	n, err := c.writeContext(ctx, b, high)
 	if err != nil {
 		return fmt.Errorf("conn %s write err=%w", c.RemoteAddr().String(), err)
 	}
 
 	if n == 0 {
-		return fmt.Errorf("wrote 0 bytes")
+		return requestWriteError(false, errors.New("wrote 0 bytes"))
 	}
 
 	return nil

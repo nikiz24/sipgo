@@ -10,6 +10,7 @@ import (
 
 // Request RFC 3261 - 7.1.
 type Request struct {
+	preferredTCP *TCPConnection
 	MessageData
 	Method    RequestMethod
 	Recipient Uri
@@ -18,6 +19,12 @@ type Request struct {
 	Laddr Addr
 	// raddr is address set after resolving Via
 	raddr Addr
+}
+
+// PreferTCPConnection keeps a dialog on its original stream when the client
+// still owns that stream and the request resolves to the same next hop.
+func (req *Request) PreferTCPConnection(conn *TCPConnection) {
+	req.preferredTCP = conn
 }
 
 // NewRequest creates base for building sip Request
@@ -250,7 +257,7 @@ func newAckRequestNon2xx(inviteRequest *Request, inviteResponse *Response, body 
 	// header fields, those header fields MUST appear in the ACK to non-2xx response.
 	if len(inviteRequest.GetHeaders("Route")) > 0 {
 		CopyHeaders("Route", inviteRequest, ackRequest)
-	} 
+	}
 
 	maxForwardsHeader := MaxForwardsHeader(70)
 	ackRequest.AppendHeader(&maxForwardsHeader)
@@ -345,9 +352,11 @@ func cloneRequest(req *Request) *Request {
 	newReq.SetBody(slices.Clone(req.Body()))
 	newReq.SetTransport(req.Transport())
 	newReq.SetSource(req.Source())
+	newReq.receivedTCP = req.receivedTCP
 	newReq.SetDestination(req.Destination())
 	newReq.raddr = req.raddr
 	newReq.Laddr = req.Laddr
+	newReq.preferredTCP = req.preferredTCP
 
 	return newReq
 }

@@ -298,7 +298,7 @@ func (t *TransportWS) GetConnection(addr string) Connection {
 }
 
 func (t *TransportWS) CreateConnection(ctx context.Context, laddr Addr, raddr Addr, handler MessageHandler) (Connection, error) {
-	conn, err := t.pool.addSingleflight(raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
+	conn, err := t.pool.addSingleflight(ctx, raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
 		var tladdr *net.TCPAddr = nil
 		if laddr.IP != nil {
 			tladdr = &net.TCPAddr{
@@ -348,7 +348,7 @@ type WSConnection struct {
 
 	mu       sync.RWMutex
 	refcount int
-	writeMu  sync.Mutex
+	writeMu  socketWriteGate
 
 	writeAborted atomic.Bool
 }
@@ -500,9 +500,13 @@ func (c *WSConnection) Write(b []byte) (n int, err error) {
 	return c.writeFrame(ws.OpText, b)
 }
 
-func (c *WSConnection) writeFrame(op ws.OpCode, b []byte) (n int, err error) {
+func (c *WSConnection) writeFrame(op ws.OpCode, b []byte) (int, error) {
+	return c.writeFrameContext(context.Background(), op, b)
+}
+
+func (c *WSConnection) writeFrameContext(ctx context.Context, op ws.OpCode, b []byte) (n int, err error) {
 	if c.isWriteAborted() {
-		return 0, net.ErrClosed
+		return 0, requestWriteError(false, net.ErrClosed)
 	}
 
 	if SIPDebug && op == ws.OpText {
@@ -514,34 +518,48 @@ func (c *WSConnection) writeFrame(op ws.OpCode, b []byte) (n int, err error) {
 		fs = ws.MaskFrameInPlace(fs)
 	}
 
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.isWriteAborted() {
-		return 0, net.ErrClosed
-	}
+	var deadline time.Time
 	if c.writeTimeout > 0 {
-		if err := c.Conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
-			return 0, err
-		}
+		deadline = time.Now().Add(c.writeTimeout)
 	}
+	if err := c.writeMu.acquire(ctx); err != nil {
+		return 0, requestWriteError(false, err)
+	}
+	defer c.writeMu.release()
+	if c.isWriteAborted() {
+		return 0, requestWriteError(false, net.ErrClosed)
+	}
+	cleanup, err := setRequestWriteDeadline(ctx, c.Conn, deadline)
+	if err != nil {
+		return 0, requestWriteError(false, err)
+	}
+	defer cleanup()
 	// Keep the header separate so Write reports only bytes from the payload.
 	err = ws.WriteHeader(c.Conn, fs.Header)
 	if err == nil {
 		n, err = c.Conn.Write(fs.Payload)
+		if err == nil && n != len(fs.Payload) {
+			err = io.ErrShortWrite
+		}
 	}
 	if err != nil {
 		// A failed frame may have left bytes in the stream. Retire it before
 		// releasing the write lock so the next frame cannot follow those bytes.
 		c.writeAborted.Store(true)
 		abortStreamWrite(c.Conn)
+		err = requestWriteError(true, err)
 	}
 
 	return n, err
 }
 
 func (c *WSConnection) WriteMsg(msg Message) error {
+	return c.WriteMsgContext(context.Background(), msg)
+}
+
+func (c *WSConnection) WriteMsgContext(ctx context.Context, msg Message) error {
 	if c.isWriteAborted() {
-		return fmt.Errorf("conn %s write err=%w", c.RemoteAddr().String(), net.ErrClosed)
+		return fmt.Errorf("conn %s write err=%w", c.RemoteAddr().String(), requestWriteError(false, net.ErrClosed))
 	}
 
 	buf := bufPool.Get().(*bytes.Buffer)
@@ -549,13 +567,13 @@ func (c *WSConnection) WriteMsg(msg Message) error {
 	buf.Reset()
 	msg.StringWrite(buf)
 
-	n, err := c.writeFrame(ws.OpText, buf.Bytes())
+	n, err := c.writeFrameContext(ctx, ws.OpText, buf.Bytes())
 	if err != nil {
 		return fmt.Errorf("conn %s write err=%w", c.RemoteAddr().String(), err)
 	}
 
 	if n == 0 {
-		return fmt.Errorf("wrote 0 bytes")
+		return requestWriteError(true, errors.New("wrote 0 bytes"))
 	}
 
 	return nil

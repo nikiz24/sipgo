@@ -371,9 +371,17 @@ func (l *TransportLayer) WriteMsgTo(msg Message, addr string, network string) er
 
 	case *Response:
 
-		conn, err = l.GetConnection(network, addr)
-		if err != nil {
-			return err
+		if received := m.receivedTCP; NetworkToLower(network) == "tcp" && received != nil &&
+			received.owner == l.tcp && received.RemoteAddr().String() == addr {
+			if !received.PinTCPDialog() {
+				return net.ErrClosed
+			}
+			conn = received
+		} else {
+			conn, err = l.GetConnection(network, addr)
+			if err != nil {
+				return err
+			}
 		}
 
 		defer conn.TryClose()
@@ -431,7 +439,11 @@ func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Reque
 	req.raddr = raddr
 
 	fixedLocalAddr := laddr.IP != nil && laddr.Port > 0
-	if fixedLocalAddr && network == "udp" {
+	if preferred := req.preferredTCP; network == "tcp" && preferred != nil &&
+		preferred.owner == l.tcp && preferred.RemoteAddr().String() == raddr.String() &&
+		(!fixedLocalAddr || preferred.LocalAddr().String() == laddr.String()) && preferred.PinTCPDialog() {
+		c = preferred
+	} else if fixedLocalAddr && network == "udp" {
 		c = transport.GetConnection(laddr.String())
 	} else if fixedLocalAddr || l.connectionReuse {
 		c = transport.GetConnection(raddr.String())
@@ -453,6 +465,7 @@ func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Reque
 	}
 
 	if err := l.overrideSentBy(c, viaHop); err != nil {
+		_, _ = c.TryClose()
 		return nil, err
 	}
 
@@ -468,6 +481,12 @@ func (l *TransportLayer) serverRequestConnection(ctx context.Context, req *Reque
 	transport := l.getTransport(network)
 	if transport == nil {
 		return nil, fmt.Errorf("transport %s is not supported", network)
+	}
+	if received := req.receivedTCP; network == "tcp" && received != nil && received.owner == l.tcp {
+		if !received.PinTCPDialog() {
+			return nil, net.ErrClosed
+		}
+		return received, nil
 	}
 
 	sourceAddr := req.MessageData.Source()

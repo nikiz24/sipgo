@@ -126,6 +126,7 @@ type Message interface {
 }
 
 type MessageData struct {
+	receivedTCP *TCPConnection
 	// message headers
 	headers
 	// Set to 2.0 version by default

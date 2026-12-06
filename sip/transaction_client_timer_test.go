@@ -1,0 +1,120 @@
+//go:build go1.25
+
+package sip
+
+import (
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func timerTestInvite(t *testing.T) (*ClientTx, net.Conn) {
+	t.Helper()
+	client, peer := net.Pipe()
+	t.Cleanup(func() { client.Close(); peer.Close() })
+	req := NewRequest(INVITE, Uri{Scheme: "sip", Host: "example.org"})
+	req.SetTransport("TCP")
+	tx := NewClientTx("timer-fixture", req, &TCPConnection{Conn: client, refcount: 2}, slog.Default())
+	t.Cleanup(tx.Terminate)
+	return tx, peer
+}
+
+func TestInviteTimerMWhileTUIsBusy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tx, peer := timerTestInvite(t)
+		go io.Copy(io.Discard, peer)
+		if err := tx.Init(); err != nil {
+			t.Fatal(err)
+		}
+
+		// The TU is still working on an earlier provisional, e.g. PRACK.
+		go tx.Receive(NewResponse(180, "Ringing"))
+		synctest.Wait()
+		first := NewResponse(200, "First")
+		go tx.Receive(first)
+		synctest.Wait()
+		beforeRegistration := NewResponse(200, "Fork before hook registration")
+		tx.Receive(beforeRegistration)
+		var deliveries []*Response
+		tx.OnRetransmission(func(r *Response) { deliveries = append(deliveries, r) })
+		time.Sleep(Timer_M - time.Millisecond)
+		inWindow := NewResponse(200, "Last fork inside Timer M")
+		tx.Receive(inWindow)
+		time.Sleep(2 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-tx.Done():
+		default:
+			t.Fatal("busy TU postponed Timer M")
+		}
+		tx.Receive(NewResponse(200, "Outside Timer M"))
+		if len(deliveries) != 2 || deliveries[0] != beforeRegistration || deliveries[1] != inWindow {
+			t.Fatalf("unexpected Accepted callback deliveries: %v", deliveries)
+		}
+		select {
+		case got := <-tx.Responses():
+			if got != first {
+				t.Fatalf("retained first final = %v", got)
+			}
+		default:
+			t.Fatal("original accepted response unavailable after Done")
+		}
+		select {
+		case <-tx.Responses():
+			t.Fatal("first final returned twice")
+		default:
+		}
+		peer.Close()
+	})
+}
+
+func TestInviteTimerBCoversOnlyCalling(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		name := "calling"
+		if early {
+			name = "provisional_before_write_returns"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tx, peer := timerTestInvite(t)
+				started := make(chan error, 1)
+				go func() { started <- tx.Init() }()
+				synctest.Wait()
+				if early {
+					go tx.Receive(NewResponse(100, "Trying"))
+					synctest.Wait()
+				}
+				go io.Copy(io.Discard, peer)
+				if err := <-started; err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(Timer_B + time.Millisecond)
+				synctest.Wait()
+				if early {
+					select {
+					case <-tx.Done():
+						t.Fatalf("Timer B terminated Proceeding: %v", tx.Err())
+					default:
+					}
+					if r := <-tx.Responses(); r.StatusCode != 100 {
+						t.Fatal(r)
+					}
+				} else {
+					select {
+					case <-tx.Done():
+						if !errors.Is(tx.Err(), ErrTransactionTimeout) {
+							t.Fatal(tx.Err())
+						}
+					default:
+						t.Fatal("unanswered INVITE outlived Timer B")
+					}
+				}
+				peer.Close()
+			})
+		})
+	}
+}
