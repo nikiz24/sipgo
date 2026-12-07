@@ -1,17 +1,86 @@
 package sip
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"os"
+	"os/exec"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/emiago/sipgo/fakes"
 	"github.com/stretchr/testify/require"
 )
+
+type countedTCPAddresses struct {
+	*fakes.TCPConn
+	lookups int
+}
+
+func (c *countedTCPAddresses) LocalAddr() net.Addr {
+	c.lookups++
+	return c.TCPConn.LocalAddr()
+}
+
+func (c *countedTCPAddresses) RemoteAddr() net.Addr {
+	c.lookups++
+	return c.TCPConn.RemoteAddr()
+}
+
+func TestTCPConnectionOnlyFormatsAddressesForDiagnostics(t *testing.T) {
+	const child = "SIPGO_TEST_TCP_ADDRESS_DIAGNOSTICS"
+	if os.Getenv(child) == "" {
+		// Isolate logger configuration from transport goroutines in other tests.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTCPConnectionOnlyFormatsAddressesForDiagnostics$")
+		cmd.Env = append(os.Environ(), child+"=1", "GORACE=atexit_sleep_ms=0")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		return
+	}
+
+	SetDefaultLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	socket := &countedTCPAddresses{TCPConn: &fakes.TCPConn{
+		LAddr: net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5060},
+		RAddr: net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5060},
+	}}
+	conn := (&TransportTCP{}).newConnection(socket, 2)
+	require.Equal(t, 3, conn.Ref(1))
+	refs, err := conn.TryClose()
+	require.NoError(t, err)
+	require.Equal(t, 2, refs)
+	require.Zero(t, socket.lookups)
+
+	var output bytes.Buffer
+	SetDefaultLogger(slog.New(slog.NewTextHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	require.Equal(t, 3, conn.Ref(1))
+	refs, err = conn.TryClose()
+	require.NoError(t, err)
+	require.Equal(t, 2, refs)
+	require.Equal(t, 2, socket.lookups)
+	require.Contains(t, output.String(), `msg="TCP reference increment" ip=127.0.0.1:5060 dst=127.0.0.2:5060 ref=3`)
+	require.Contains(t, output.String(), `msg="TCP reference decrement" ip=127.0.0.1:5060 dst=127.0.0.2:5060 ref=2`)
+}
+
+func BenchmarkTCPConnectionBorrowRelease(b *testing.B) {
+	socket := &fakes.TCPConn{
+		LAddr: net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5060},
+		RAddr: net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5060},
+	}
+	conn := (&TransportTCP{}).newConnection(socket, 2)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		conn.Ref(1)
+		_, _ = conn.TryClose()
+	}
+}
 
 type activeWriteProbe struct {
 	net.Conn

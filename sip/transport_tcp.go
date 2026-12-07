@@ -303,6 +303,10 @@ type TCPConnection struct {
 	connID uint64
 	owner  *TransportTCP
 
+	addressOnce sync.Once
+	localText   string
+	remoteText  string
+
 	readTimeout  time.Duration
 	writeTimeout time.Duration
 
@@ -323,6 +327,17 @@ func (c *TCPConnection) isWriteAborted() bool {
 	return c.writeAborted.Load()
 }
 
+func (c *TCPConnection) socketAddresses() (local, remote string) {
+	if c.connID == 0 {
+		return c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String()
+	}
+	// The endpoints stay fixed for the lifetime of a managed stream.
+	c.addressOnce.Do(func() {
+		c.localText, c.remoteText = c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String()
+	})
+	return c.localText, c.remoteText
+}
+
 func (c *TCPConnection) Ref(i int) int {
 	c.mu.Lock()
 	c.refcount += i
@@ -331,7 +346,10 @@ func (c *TCPConnection) Ref(i int) int {
 	}
 	ref := c.refcount
 	c.mu.Unlock()
-	DefaultLogger().Debug("TCP reference increment", "ip", c.LocalAddr().String(), "dst", c.RemoteAddr().String(), "ref", ref)
+	if logger := DefaultLogger(); logger.Enabled(context.Background(), slog.LevelDebug) {
+		local, remote := c.socketAddresses()
+		logger.Debug("TCP reference increment", "ip", local, "dst", remote, "ref", ref)
+	}
 	return ref
 }
 
@@ -349,7 +367,10 @@ func (c *TCPConnection) Close() error {
 	if alreadyClosed {
 		return nil
 	}
-	DefaultLogger().Debug("TCP doing hard close", "ip", c.LocalAddr().String(), "dst", c.RemoteAddr().String(), "ref", 0)
+	if logger := DefaultLogger(); logger.Enabled(context.Background(), slog.LevelDebug) {
+		local, remote := c.socketAddresses()
+		logger.Debug("TCP doing hard close", "ip", local, "dst", remote, "ref", 0)
+	}
 	return c.Conn.Close()
 }
 
@@ -363,17 +384,26 @@ func (c *TCPConnection) TryClose() (int, error) {
 	ref := c.refcount
 	c.scheduleRetiredCloseLocked()
 	c.mu.Unlock()
-	DefaultLogger().Debug("TCP reference decrement", "ip", c.LocalAddr().String(), "dst", c.RemoteAddr().String(), "ref", ref)
+	logger := DefaultLogger()
+	debug := logger.Enabled(context.Background(), slog.LevelDebug)
+	if debug {
+		local, remote := c.socketAddresses()
+		logger.Debug("TCP reference decrement", "ip", local, "dst", remote, "ref", ref)
+	}
 	if ref > 0 {
 		return ref, nil
 	}
 
 	if ref < 0 {
-		DefaultLogger().Warn("TCP ref went negative", "ip", c.LocalAddr().String(), "dst", c.RemoteAddr().String(), "ref", ref)
+		local, remote := c.socketAddresses()
+		logger.Warn("TCP ref went negative", "ip", local, "dst", remote, "ref", ref)
 		return 0, nil
 	}
 
-	DefaultLogger().Debug("TCP closing", "ip", c.LocalAddr().String(), "dst", c.RemoteAddr().String(), "ref", ref)
+	if debug {
+		local, remote := c.socketAddresses()
+		logger.Debug("TCP closing", "ip", local, "dst", remote, "ref", ref)
+	}
 	if c.isWriteAborted() {
 		return ref, nil
 	}
@@ -390,7 +420,8 @@ func (c *TCPConnection) Read(b []byte) (n int, err error) {
 	// Some debug hook. TODO move to proper way
 	n, err = c.Conn.Read(b)
 	if SIPDebug {
-		logSIPRead("TCP", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b[:n])
+		local, remote := c.socketAddresses()
+		logSIPRead("TCP", local, remote, b[:n])
 	}
 	return n, err
 }
@@ -410,7 +441,8 @@ func (c *TCPConnection) writeContext(ctx context.Context, b []byte, high bool) (
 	}
 	n, err := c.writeSocketContext(ctx, b, deadline, high)
 	if SIPDebug && n > 0 {
-		logSIPWrite("TCP", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b[:n])
+		local, remote := c.socketAddresses()
+		logSIPWrite("TCP", local, remote, b[:n])
 	}
 	return n, err
 }
@@ -425,7 +457,7 @@ func (c *TCPConnection) writeSocketContext(ctx context.Context, b []byte, deadli
 	trace := requestWriteTrace(ctx)
 	var queued time.Time
 	if trace != nil {
-		trace.LocalAddr, trace.RemoteAddr = c.LocalAddr().String(), c.RemoteAddr().String()
+		trace.LocalAddr, trace.RemoteAddr = c.socketAddresses()
 		trace.Stage, queued = "write_queue", time.Now()
 	}
 	var err error
