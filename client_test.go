@@ -88,6 +88,19 @@ func TestClientRequestBuild(t *testing.T) {
 	assert.Equal(t, "0", clen.Value())
 }
 
+func TestClientPreparedRequestRepairsEmptyBodyContentLength(t *testing.T) {
+	ua, err := NewUA()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ua.Close() })
+	client, err := NewClient(ua)
+	require.NoError(t, err)
+	request := sip.NewRequest(sip.ACK, sip.Uri{User: "bob", Host: "example.com"})
+	length := sip.ContentLengthHeader(42)
+	request.AppendHeader(&length)
+	require.NoError(t, ClientRequestBuild(client, request))
+	require.Zero(t, *request.ContentLength())
+}
+
 func TestClientRequestBuildWithNAT(t *testing.T) {
 	// ua, err := NewUA(WithUserAgentIP(net.ParseIP("10.0.0.0")))
 	ua, err := NewUA()
@@ -423,5 +436,20 @@ func BenchmarkClientTransactionRequestBuild(t *testing.B) {
 	for i := 0; i < t.N; i++ {
 		req := sip.NewRequest(sip.INVITE, sip.Uri{User: "test", Host: "localhost"})
 		clientRequestBuildReq(c, req)
+	}
+}
+
+func BenchmarkClientPreparedRequestBuild(b *testing.B) {
+	ua, err := NewUA()
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = ua.Close() })
+	client, err := NewClient(ua)
+	require.NoError(b, err)
+	request := sip.NewRequest(sip.ACK, sip.Uri{User: "bob", Host: "example.com"})
+	require.NoError(b, ClientRequestBuild(client, request))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = ClientRequestBuild(client, request)
 	}
 }

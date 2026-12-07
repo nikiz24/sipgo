@@ -302,23 +302,43 @@ func (c *Client) digestTransactionRequest(ctx context.Context, req *sip.Request,
 // Behavior is same as TransactionRequest
 // Non-transaction ACK request should be passed like this
 func (c *Client) WriteRequest(req *sip.Request, options ...ClientRequestOption) error {
+	return c.writeRequest(context.TODO(), req, options, false)
+}
+
+// WriteRequestContext sends a request directly to the transport layer,
+// without starting a client transaction. The context applies to connection
+// acquisition and the write. A successful write reports local completion.
+func (c *Client) WriteRequestContext(ctx context.Context, req *sip.Request, options ...ClientRequestOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.writeRequest(ctx, req, options, true)
+}
+
+func (c *Client) writeRequest(ctx context.Context, req *sip.Request, options []ClientRequestOption, contextual bool) error {
 	if len(options) == 0 {
-		clientRequestBuildReq(c, req)
-		return c.writeReq(req)
+		if err := clientRequestBuildReq(c, req); err != nil {
+			return err
+		}
+	} else {
+		for _, o := range options {
+			if err := o(c, req); err != nil {
+				return err
+			}
+		}
 	}
 
-	for _, o := range options {
-		if err := o(c, req); err != nil {
+	if contextual {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}
-	return c.writeReq(req)
-}
-
-func (c *Client) writeReq(req *sip.Request) error {
 	if c.TxRequester != nil {
-		_, err := c.TxRequester.Request(context.TODO(), req)
+		_, err := c.TxRequester.Request(ctx, req)
 		return err
+	}
+	if contextual {
+		return c.tp.WriteRequestContext(ctx, req)
 	}
 	return c.tp.WriteMsg(req)
 }
@@ -399,10 +419,14 @@ func clientRequestBuildReq(c *Client, req *sip.Request) error {
 		mustHeader = append(mustHeader, &maxfwd)
 	}
 
-	req.PrependHeader(mustHeader...)
+	if len(mustHeader) > 0 {
+		req.PrependHeader(mustHeader...)
+	}
 
 	if req.Body() == nil {
-		req.SetBody(nil)
+		if length := req.ContentLength(); length == nil || *length != 0 {
+			req.SetBody(nil)
+		}
 	}
 
 	// Set local addr, transport layer will check is present

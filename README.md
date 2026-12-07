@@ -272,6 +272,9 @@ req := sip.NewRequest(sip.ACK, sip.Uri{User:"bob", Host: "example.com"})
 client.WriteRequest(req)
 ```
 
+Use `WriteRequestContext(ctx, req)` to bound connection acquisition and
+the local write for a stateless request, including a dialog ACK.
+
 ## Dialog handling
 
 `DialogUA` is helper struct to create `Dialog`. 

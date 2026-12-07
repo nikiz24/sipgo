@@ -420,7 +420,7 @@ func (s *DialogClientSession) WriteAck(ctx context.Context, ack *sip.Request) er
 		}
 	})
 
-	if err := s.UA.Client.WriteRequest(ack, s.requestValidate); err != nil {
+	if err := s.UA.Client.WriteRequestContext(ctx, ack, s.requestValidate); err != nil {
 		// Make sure we close our error
 		// s.Close()
 		return err

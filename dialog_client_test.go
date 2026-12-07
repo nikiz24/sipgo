@@ -120,6 +120,27 @@ func TestDialogClientRequestRecordRouteHeaders(t *testing.T) {
 
 }
 
+func TestDialogClientACKHonorsCancellation(t *testing.T) {
+	writes := 0
+	client := testClient(t, func(req *sip.Request) *sip.Response {
+		writes++
+		return sip.NewResponseFromRequest(req, 200, "OK", nil)
+	})
+	invite := sip.NewRequest(sip.INVITE, sip.Uri{User: "bob", Host: "example.com"})
+	require.NoError(t, clientRequestBuildReq(client, invite))
+	answer := sip.NewResponseFromRequest(invite, 200, "OK", nil)
+	answer.AppendHeader(sip.NewHeader("Contact", "<sip:bob@example.com>"))
+	dialog := DialogClientSession{
+		UA:       &DialogUA{Client: client},
+		Dialog:   Dialog{InviteRequest: invite, InviteResponse: answer},
+		inviteTx: sip.NewClientTx("test", invite, nil, slog.Default()),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, dialog.Ack(ctx), context.Canceled)
+	require.Zero(t, writes)
+}
+
 func TestDialogClientMultiRequest(t *testing.T) {
 	var sentReq *sip.Request
 	client := testClient(t, func(req *sip.Request) *sip.Response {

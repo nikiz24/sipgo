@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -65,6 +66,56 @@ func TestTCPSharedWriteDeadline(t *testing.T) {
 	if got := probe.rewrites.Load(); got != 0 {
 		t.Fatalf("a later writer replaced an active socket deadline %d time(s)", got)
 	}
+}
+
+func TestTransportDirectRequestCancelWhileQueued(t *testing.T) {
+	local, peer := net.Pipe()
+	defer local.Close()
+	defer peer.Close()
+	layer := NewTransportLayer(net.DefaultResolver, NewParser(), nil)
+	probe := &activeWriteProbe{Conn: local, started: make(chan struct{})}
+	conn := layer.tcp.newConnection(probe, 1)
+
+	req := NewRequest(ACK, Uri{Host: "127.0.0.1", Port: 5060})
+	req.SetTransport("TCP")
+	req.AppendHeader(&ViaHeader{ProtocolName: "SIP", ProtocolVersion: "2.0", Transport: "TCP", Host: "127.0.0.1", Port: 5061})
+	layer.tcp.pool.Add(req.Destination(), conn)
+	first := make(chan error, 1)
+	go func() { first <- conn.WriteMsg(NewResponse(200, "OK")) }()
+	select {
+	case <-probe.started:
+	case <-time.After(time.Second):
+		t.Fatal("first write did not start")
+	}
+
+	bound := make(chan struct{})
+	trace := RequestWriteTrace{OnConnectionBound: func(uint64, string, string) { close(bound) }}
+	ctx, cancel := context.WithCancel(WithRequestWriteTrace(context.Background(), &trace))
+	defer cancel()
+	second := make(chan error, 1)
+	go func() { second <- layer.WriteRequestContext(ctx, req) }()
+	select {
+	case <-bound:
+	case <-time.After(time.Second):
+		t.Fatal("direct request did not borrow the pooled connection")
+	}
+	cancel()
+	select {
+	case err := <-second:
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, ErrRequestNotWritten)
+		require.Equal(t, "write_queue", trace.Stage)
+		require.Zero(t, trace.BytesWritten)
+	case <-time.After(time.Second):
+		t.Fatal("direct request remained queued after cancellation")
+	}
+	require.EqualValues(t, 1, probe.writes.Load())
+	require.Zero(t, probe.rewrites.Load())
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(time.Second)))
+	var buffer [256]byte
+	_, err := peer.Read(buffer[:])
+	require.NoError(t, err)
+	require.NoError(t, <-first)
 }
 
 func TestTCPZeroByteWriteTimeoutAbortsUnknownConnection(t *testing.T) {

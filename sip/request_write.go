@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// RequestWriteTrace records synchronous transaction startup. The caller owns
-// one trace per request and reads it only after TransactionLayer.Request returns.
+// RequestWriteTrace records synchronous transaction startup or a direct write.
+// The caller owns one trace per request and reads it after the operation returns.
 type RequestWriteTrace struct {
 	Stage                     string
 	Connection, Queue, Socket time.Duration
@@ -42,7 +42,7 @@ func WithRequestConnectionObserver(ctx context.Context, observe func(uint64, str
 	return ctx
 }
 
-// ErrRequestNotWritten marks a client transaction startup failure before any
+// ErrRequestNotWritten marks a request write failure before any
 // SIP bytes were submitted. ErrRequestWriteUncertain marks a partial stream
 // write or a transport that cannot confirm how much reached the socket.
 var (

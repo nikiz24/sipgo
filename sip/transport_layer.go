@@ -340,6 +340,9 @@ func (l *TransportLayer) ListenPorts(network string) []int {
 }
 
 func (l *TransportLayer) WriteMsg(msg Message) error {
+	if req, ok := msg.(*Request); ok {
+		return l.writeRequest(context.Background(), req, false)
+	}
 	network := msg.Transport()
 	addr := msg.Destination()
 	return l.WriteMsgTo(msg, addr, network)
@@ -373,15 +376,7 @@ func (l *TransportLayer) WriteMsgTo(msg Message, addr string, network string) er
 	//    one indicated in the top Via, the value in the top Via MUST be
 	//    changed.
 	case *Request:
-		var ctx = context.Background()
-		//Every new request must be handled in seperate connection
-		conn, err = l.ClientRequestConnection(ctx, m)
-		if err != nil {
-			return err
-		}
-
-		// Reference counting should prevent us closing connection too early
-		defer conn.TryClose()
+		return l.writeRequest(context.Background(), m, false)
 
 	case *Response:
 
@@ -406,6 +401,57 @@ func (l *TransportLayer) WriteMsgTo(msg Message, addr string, network string) er
 	}
 
 	return err
+}
+
+// WriteRequestContext sends an already prepared request without a
+// transaction. The same context is used to acquire the connection and write
+// the request. As with WriteMsg, the request may be updated by the transport.
+func (l *TransportLayer) WriteRequestContext(ctx context.Context, req *Request) error {
+	return l.writeRequest(ctx, req, true)
+}
+
+func (l *TransportLayer) writeRequest(ctx context.Context, req *Request, contextual bool) error {
+	trace := requestWriteTrace(ctx)
+	var started time.Time
+	if trace != nil {
+		trace.Stage, started = "connection", time.Now()
+	}
+	if err := ctx.Err(); err != nil {
+		return requestWriteError(false, err)
+	}
+	conn, err := l.ClientRequestConnection(ctx, req)
+	if trace != nil {
+		trace.Connection = time.Since(started)
+	}
+	if err != nil {
+		if contextual {
+			return requestWriteError(false, err)
+		}
+		return err
+	}
+	defer conn.TryClose()
+	if !contextual {
+		return conn.WriteMsg(req)
+	}
+
+	writer, ok := conn.(interface {
+		WriteMsgContext(context.Context, Message) error
+	})
+	if !ok {
+		return requestWriteError(false, fmt.Errorf("transport %s does not support contextual writes", req.Transport()))
+	}
+	if trace != nil {
+		trace.Stage = "write"
+		trace.LocalAddr = conn.LocalAddr().String()
+		if tcp, ok := conn.(*TCPConnection); ok && NetworkToLower(req.Transport()) == "tcp" {
+			trace.RemoteAddr = tcp.RemoteAddr().String()
+			trace.ConnID = tcp.connID
+			if trace.OnConnectionBound != nil {
+				trace.OnConnectionBound(trace.ConnID, trace.LocalAddr, trace.RemoteAddr)
+			}
+		}
+	}
+	return writer.WriteMsgContext(ctx, req)
 }
 
 // ClientRequestConnection is based on
