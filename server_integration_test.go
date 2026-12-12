@@ -2,10 +2,13 @@ package sipgo
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	_ "embed"
 	"errors"
+	"math/big"
 	"net"
 	"os"
 	"strconv"
@@ -19,64 +22,47 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// This will generate TLS certificates needed for test below
-// openssl is required
-//go:generate bash -c "cd testdata && ./generate_certs_rsa.sh"
+// The module archive omits generated TLS fixtures. Give this test process its
+// own identities and explicitly trust its server certificate on the client.
+var loopbackServerIdentity = sync.OnceValues(func() (tls.Certificate, error) {
+	return newTestTLSIdentity(x509.ExtKeyUsageServerAuth)
+})
 
-var (
-	//go:embed testdata/certs/server.crt
-	rootCA []byte
-
-	//go:embed testdata/certs/server.crt
-	serverCRT []byte
-
-	//go:embed testdata/certs/server.key
-	serverKEY []byte
-
-	//go:embed testdata/certs/client.crt
-	clientCRT []byte
-
-	//go:embed testdata/certs/client.key
-	clientKEY []byte
-)
+func newTestTLSIdentity(usage x509.ExtKeyUsage) (tls.Certificate, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+		IPAddresses: []net.IP{net.ParseIP("127.1.1.100")},
+		KeyUsage:    x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{usage},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	leaf, err := x509.ParseCertificate(der)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, err
+}
 
 func testServerTlsConfig(t testing.TB) *tls.Config {
-	require.NotEmpty(t, serverCRT)
-	require.NotEmpty(t, serverKEY)
-
-	cert, err := tls.X509KeyPair(serverCRT, serverKEY)
+	t.Helper()
+	cert, err := loopbackServerIdentity()
 	require.NoError(t, err)
-	cfg := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-	}
-
-	return cfg
+	return &tls.Config{Certificates: []tls.Certificate{cert}}
 }
 
 func testClientTlsConfig(t testing.TB) *tls.Config {
-	require.NotEmpty(t, clientCRT)
-	require.NotEmpty(t, clientKEY)
-	require.NotEmpty(t, rootCA)
-
-	cert, err := tls.X509KeyPair(clientCRT, clientKEY)
+	t.Helper()
+	server, err := loopbackServerIdentity()
 	require.NoError(t, err)
-
+	cert, err := newTestTLSIdentity(x509.ExtKeyUsageClientAuth)
+	require.NoError(t, err)
 	roots := x509.NewCertPool()
-
-	ok := roots.AppendCertsFromPEM(rootCA)
-	if !ok {
-		panic("failed to parse root certificate")
-	}
-
-	tlsConf := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		RootCAs:      roots,
-		// InsecureSkipVerify: false,
-		// InsecureSkipVerify: true,
-		// MinVersion:         tls.VersionTLS12,
-	}
-
-	return tlsConf
+	roots.AddCert(server.Leaf)
+	return &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: roots}
 }
 
 func TestIntegrationClientServer(t *testing.T) {
