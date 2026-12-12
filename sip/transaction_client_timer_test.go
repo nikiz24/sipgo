@@ -31,6 +31,7 @@ func TestInviteTimerMWhileTUIsBusy(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		responses := tx.Responses()
 		// The TU is still working on an earlier provisional, e.g. PRACK.
 		go tx.Receive(NewResponse(180, "Ringing"))
 		synctest.Wait()
@@ -56,7 +57,7 @@ func TestInviteTimerMWhileTUIsBusy(t *testing.T) {
 			t.Fatalf("unexpected Accepted callback deliveries: %v", deliveries)
 		}
 		select {
-		case got := <-tx.Responses():
+		case got := <-responses:
 			if got != first {
 				t.Fatalf("retained first final = %v", got)
 			}
@@ -67,6 +68,28 @@ func TestInviteTimerMWhileTUIsBusy(t *testing.T) {
 		case <-tx.Responses():
 			t.Fatal("first final returned twice")
 		default:
+		}
+		peer.Close()
+	})
+}
+
+func TestInviteResponsesRemainOrderedBeforeTimerM(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tx, peer := timerTestInvite(t)
+		go io.Copy(io.Discard, peer)
+		if err := tx.Init(); err != nil {
+			t.Fatal(err)
+		}
+		responses := tx.Responses()
+		want := []*Response{NewResponse(100, "Trying"), NewResponse(180, "Ringing"), NewResponse(183, "Session Progress"), NewResponse(200, "OK")}
+		for _, r := range want {
+			go tx.Receive(r)
+			synctest.Wait()
+		}
+		for _, r := range want {
+			if got := <-responses; got != r {
+				t.Fatalf("received %v, want %v", got, r)
+			}
 		}
 		peer.Close()
 	})

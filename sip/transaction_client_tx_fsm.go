@@ -436,10 +436,7 @@ func (tx *ClientTx) passInviteResponse(accepted bool) {
 		tx.inviteDeliveryStop = make(chan struct{})
 	}
 	stop := tx.inviteDeliveryStop
-	var fallback chan *Response
 	if accepted {
-		fallback = make(chan *Response, 1)
-		tx.acceptedFallback = fallback
 		tx.acceptedHandoff = delivered
 	}
 	tx.mu.Unlock()
@@ -451,8 +448,14 @@ func (tx *ClientTx) passInviteResponse(accepted bool) {
 	select {
 	case tx.responses <- res:
 	case <-stop:
-		if fallback != nil {
-			fallback <- res
+		if accepted {
+			// Earlier handoffs have finished. If the TU did not consume the
+			// last provisional before expiry, give its slot to the final.
+			select {
+			case <-tx.responses:
+			default:
+			}
+			tx.responses <- res
 		}
 	}
 	close(delivered)

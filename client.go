@@ -227,12 +227,24 @@ func (c *Client) Do(ctx context.Context, req *sip.Request, opts ...ClientRequest
 			return res, nil
 
 		case <-tx.Done():
-			return nil, tx.Err()
+			return finalResponseAfterDone(tx)
 
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
+}
+
+// A completed INVITE can still hold the final response for a busy caller.
+func finalResponseAfterDone(tx sip.ClientTransaction) (*sip.Response, error) {
+	select {
+	case res := <-tx.Responses():
+		if res != nil && !res.IsProvisional() {
+			return res, nil
+		}
+	default:
+	}
+	return nil, tx.Err()
 }
 
 type DigestAuth struct {
@@ -256,7 +268,7 @@ func (c *Client) DoDigestAuth(ctx context.Context, req *sip.Request, res *sip.Re
 			return res, nil
 
 		case <-tx.Done():
-			return nil, tx.Err()
+			return finalResponseAfterDone(tx)
 
 		case <-ctx.Done():
 			return nil, ctx.Err()

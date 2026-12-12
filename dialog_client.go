@@ -59,7 +59,7 @@ func (s *DialogClientSession) Do(ctx context.Context, req *sip.Request) (*sip.Re
 			return res, nil
 
 		case <-tx.Done():
-			return nil, tx.Err()
+			return finalResponseAfterDone(tx)
 
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -249,9 +249,6 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 		}
 		select {
 		case r = <-tx.Responses():
-			s.InviteResponse = r
-
-			// just pass
 		case <-ctx.Done():
 			// Send cancel
 			// https://datatracker.ietf.org/doc/html/rfc3261#section-9.1
@@ -260,9 +257,12 @@ func (s *DialogClientSession) WaitAnswer(ctx context.Context, opts AnswerOptions
 			defer tx.Terminate()
 			return s.inviteCancel(ctx, tx)
 		case <-tx.Done():
-			// tx.Err() can be empty
-			return errors.Join(fmt.Errorf("transaction terminated"), tx.Err())
+			r, err = finalResponseAfterDone(tx)
+			if r == nil {
+				return errors.Join(fmt.Errorf("transaction terminated"), err)
+			}
 		}
+		s.InviteResponse = r
 
 		if opts.OnResponse != nil {
 			if err := opts.OnResponse(r); err != nil {
@@ -344,13 +344,16 @@ func (s *DialogClientSession) inviteCancel(ctx context.Context, tx sip.ClientTra
 	if s.InviteResponse == nil {
 		select {
 		case r = <-tx.Responses():
-			s.InviteResponse = r
-			if !r.IsProvisional() {
-				// Maybe consider sending BYE
-				return fmt.Errorf("non provisional response received during CANCEL. resp=%s", r.String())
-			}
 		case <-tx.Done():
-			return errors.Join(fmt.Errorf("transaction terminated"), tx.Err())
+			var err error
+			r, err = finalResponseAfterDone(tx)
+			if r == nil {
+				return errors.Join(fmt.Errorf("transaction terminated"), err)
+			}
+		}
+		s.InviteResponse = r
+		if !r.IsProvisional() {
+			return fmt.Errorf("non provisional response received during CANCEL. resp=%s", r.String())
 		}
 	}
 
@@ -379,7 +382,12 @@ loop_487:
 			s.InviteResponse = r
 			break loop_487
 		case <-tx.Done():
-			return tx.Err()
+			final, err := finalResponseAfterDone(tx)
+			if final == nil {
+				return err
+			}
+			s.InviteResponse = final
+			break loop_487
 		case <-time.After(64 * sip.T1):
 			break loop_487
 		}
