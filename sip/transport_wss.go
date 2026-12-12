@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/url"
 	"strconv"
-	"time"
 )
 
 // TLS transport implementation
@@ -101,25 +100,17 @@ func (t *TransportWSS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 			return nil, fmt.Errorf("parse request wss uri failed: %w", err)
 		}
 
-		if deadline, ok := ctx.Deadline(); ok {
-			if err := tlsConn.SetDeadline(deadline); err != nil {
-				_ = conn.Close()
-				return nil, err
-			}
-		}
-		// Close this private handshake socket when canceled. Join a running
-		// callback before publishing the upgraded connection to the pool.
+		// Closing the private socket interrupts the handshake on cancellation
+		// or deadline expiry. Join the callback before publishing the stream.
 		done := make(chan struct{})
 		stop := context.AfterFunc(ctx, func() { defer close(done); _ = conn.Close() })
 		_, _, err = t.dialer.Upgrade(tlsConn, u)
 		if !stop() {
 			<-done
 		}
-		if err == nil {
-			err = ctx.Err()
-		}
-		if err == nil {
-			err = tlsConn.SetDeadline(time.Time{})
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// Other callers sharing this dial can retry with their own contexts.
+			err = ctxErr
 		}
 		if err != nil {
 			_ = conn.Close()
