@@ -143,10 +143,11 @@ func ServerTransactionContext(tx ServerTransaction) context.Context {
 type ClientTransaction interface {
 	Transaction
 	// Responses delivers transaction responses. After Done closes, call Responses
-	// again to check for a first INVITE 2xx retained when Timer M expired.
+	// again to check for an INVITE final retained during termination.
 	Responses() <-chan *Response
 
-	// Register response retransmission hook.
+	// OnRetransmission delivers queued responses and registers for further ones.
+	// After termination it drains any remaining responses and returns false.
 	OnRetransmission(f FnTxResponse) bool
 }
 
@@ -253,31 +254,6 @@ func (tx *baseTx) spinFsm(in fsmInput) {
 	tx.fsmMu.Lock()
 	tx.spinFsmUnsafe(in)
 	tx.fsmMu.Unlock()
-}
-
-// spinFsmWithResponse returns the error from this transition before another
-// FSM input can change it.
-func (tx *baseTx) spinFsmWithResponse(in fsmInput, resp *Response) error {
-	tx.fsmMu.Lock()
-	defer tx.fsmMu.Unlock()
-	// A matched CANCEL owns the cached 487 and its retransmissions. An
-	// explicitly terminated transaction can also retain its last FSM state.
-	if tx.fsmErr == ErrTransactionCanceled || tx.fsmErr == ErrTransactionTerminated {
-		return tx.fsmErr
-	}
-	// Explicit termination closes Done before notifying observers and
-	// publishing fsmErr. Those observers can already see a closed transaction.
-	select {
-	case <-tx.done:
-		if tx.fsmErr != nil {
-			return tx.fsmErr
-		}
-		return ErrTransactionTerminated
-	default:
-	}
-	tx.fsmResp = resp
-	tx.spinFsmUnsafe(in)
-	return tx.fsmErr
 }
 
 func (tx *baseTx) spinFsmWithRequest(in fsmInput, req *Request) {

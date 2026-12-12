@@ -83,6 +83,18 @@ func TestServerTransactionLateResponse(t *testing.T) {
 		wire.Reset()
 		return tx, req, wire
 	}
+	t.Run("late TU responses preserve an ordinary final", func(t *testing.T) {
+		tx, req, wire := newInvite(t)
+		require.NoError(t, tx.Respond(NewResponseFromRequest(req, 486, "Busy Here", nil)))
+		final := wire.String()
+		for _, code := range []int{180, 200, 503} {
+			wire.Reset()
+			require.NoError(t, tx.Respond(NewResponseFromRequest(req, code, "Late", nil)))
+			require.Empty(t, wire.String())
+			require.NoError(t, tx.Receive(req))
+			require.Equal(t, final, wire.String())
+		}
+	})
 	t.Run("cancel between status check and response", func(t *testing.T) {
 		tx, req, wire := newInvite(t)
 		require.NoError(t, tx.Err())

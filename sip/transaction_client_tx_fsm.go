@@ -265,28 +265,35 @@ func (tx *ClientTx) actInviteProceeding() fsmInput {
 	tx.mu.Lock()
 	tx.stopInviteCallingTimersLocked()
 	tx.mu.Unlock()
-	tx.passInviteResponse(false)
+	tx.passInviteResponse()
 	return FsmInputNone
 }
 
 func (tx *ClientTx) actInviteFinal() fsmInput {
 	tx.mu.Lock()
 	tx.stopInviteCallingTimersLocked()
-	tx.mu.Unlock()
-	tx.ack()
-	tx.passInviteResponse(false)
-
-	tx.mu.Lock()
-	if tx.closed {
-		tx.mu.Unlock()
-		return FsmInputNone
+	// UDP Timer D starts on entry to Completed. On a reliable transport a
+	// waiting caller gets the final before Done. Give an absent caller the
+	// same bounded handoff window, then retain the final and release the flow.
+	reliable := IsReliable(tx.origin.Transport())
+	handoffTimeout := tx.timer_d_time
+	if reliable {
+		handoffTimeout = Timer_D
 	}
-	tx.timer_d = time.AfterFunc(tx.timer_d_time, func() {
-		tx.spinFsm(client_input_timer_d)
-	})
-
+	tx.timer_d = time.AfterFunc(handoffTimeout, func() { tx.spinFsm(client_input_timer_d) })
 	tx.mu.Unlock()
 
+	ackErr := tx.ack()
+	if ackErr != nil {
+		tx.fsmErr = ackErr
+	}
+	tx.passInviteResponse()
+	if ackErr != nil {
+		return client_input_transport_err
+	}
+	if reliable {
+		return client_input_timer_d
+	}
 	return FsmInputNone
 }
 
@@ -358,8 +365,10 @@ func (tx *ClientTx) actAckResend() fsmInput {
 		case <-time.After(T2):
 		}
 	}
-	tx.ack()
-
+	if err := tx.ack(); err != nil {
+		tx.fsmErr = err
+		return client_input_transport_err
+	}
 	return FsmInputNone
 }
 
@@ -409,14 +418,14 @@ func (tx *ClientTx) actPassupAccept() fsmInput {
 	tx.stopInviteCallingTimersLocked()
 	tx.timer_m = time.AfterFunc(Timer_M, func() { tx.spinFsm(client_input_timer_m) })
 	tx.mu.Unlock()
-	tx.passInviteResponse(true)
+	tx.passInviteResponse()
 	return FsmInputNone
 }
 
 // Transport dispatch already owns a worker per response. Let that worker wait
 // for its turn to deliver without blocking later FSM inputs. A negative final
 // still reaches the TU before reliable transport's zero-duration Timer D.
-func (tx *ClientTx) passInviteResponse(accepted bool) {
+func (tx *ClientTx) passInviteResponse() {
 	res := tx.fsmResp
 	previous := tx.inviteDeliveryTail
 	if previous == nil {
@@ -437,10 +446,10 @@ func (tx *ClientTx) passInviteResponse(accepted bool) {
 	}
 	stop := tx.inviteDeliveryStop
 	var fallback chan *Response
-	if accepted {
+	if !res.IsProvisional() {
 		fallback = make(chan *Response, 1)
-		tx.acceptedFallback = fallback
-		tx.acceptedHandoff = delivered
+		tx.finalFallback = fallback
+		tx.finalHandoff = delivered
 	}
 	tx.mu.Unlock()
 	tx.inviteDeliveryTail = delivered

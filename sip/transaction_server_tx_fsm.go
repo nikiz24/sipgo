@@ -325,6 +325,9 @@ func (tx *ServerTx) passAck() {
 }
 
 func (tx *ServerTx) passResp() error {
+	if tx.userResponse != nil {
+		tx.fsmResp = tx.userResponse
+	}
 	lastResp := tx.fsmResp
 
 	if lastResp == nil {

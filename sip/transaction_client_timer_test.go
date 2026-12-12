@@ -13,11 +13,15 @@ import (
 )
 
 func timerTestInvite(t *testing.T) (*ClientTx, net.Conn) {
+	return timerTestInviteTransport(t, "TCP")
+}
+
+func timerTestInviteTransport(t *testing.T, transport string) (*ClientTx, net.Conn) {
 	t.Helper()
 	client, peer := net.Pipe()
 	t.Cleanup(func() { client.Close(); peer.Close() })
 	req := NewRequest(INVITE, Uri{Scheme: "sip", Host: "example.org"})
-	req.SetTransport("TCP")
+	req.SetTransport(transport)
 	tx := NewClientTx("timer-fixture", req, &TCPConnection{Conn: client, refcount: 2}, slog.Default())
 	t.Cleanup(tx.Terminate)
 	return tx, peer
@@ -162,6 +166,83 @@ func TestInviteTimerBCoversOnlyCalling(t *testing.T) {
 					default:
 						t.Fatal("unanswered INVITE outlived Timer B")
 					}
+				}
+				peer.Close()
+			})
+		})
+	}
+}
+
+func TestInviteACKWriteErrorPreservesFinal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tx, peer := timerTestInvite(t)
+		tx.origin.AppendHeader(&CSeqHeader{SeqNo: 1, MethodName: INVITE})
+		go io.Copy(io.Discard, peer)
+		if err := tx.Init(); err != nil {
+			t.Fatal(err)
+		}
+		peer.Close()
+		final := NewResponse(486, "Busy Here")
+		go tx.Receive(final)
+		synctest.Wait()
+		select {
+		case <-tx.Done():
+			t.Fatal("local ACK failure hid the final response")
+		case got := <-tx.Responses():
+			if got != final {
+				t.Fatalf("received %v", got)
+			}
+		}
+		<-tx.Done()
+		if !errors.Is(tx.Err(), ErrTransactionTransport) {
+			t.Fatalf("ACK failure = %v", tx.Err())
+		}
+	})
+}
+
+func TestInviteFailureExpiresWhileTUIsBusy(t *testing.T) {
+	for _, transport := range []string{"TCP", "UDP"} {
+		t.Run(transport, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tx, peer := timerTestInviteTransport(t, transport)
+				tx.origin.AppendHeader(&CSeqHeader{SeqNo: 1, MethodName: INVITE})
+				go io.Copy(io.Discard, peer)
+				if err := tx.Init(); err != nil {
+					t.Fatal(err)
+				}
+				go tx.Receive(NewResponse(180, "Ringing"))
+				synctest.Wait()
+				final := NewResponse(486, "Busy Here")
+				go tx.Receive(final)
+				synctest.Wait()
+				time.Sleep(Timer_D - time.Millisecond)
+				select {
+				case <-tx.Done():
+					t.Fatal("transaction terminated before the handoff deadline")
+				default:
+				}
+				time.Sleep(2 * time.Millisecond)
+				synctest.Wait()
+				select {
+				case <-tx.Done():
+				default:
+					t.Fatal("no-reader transaction outlived Timer D")
+				}
+				select {
+				case r := <-tx.Responses():
+					if r != final {
+						t.Fatalf("late reader got %v", r)
+					}
+				default:
+					t.Fatal("no retained final")
+				}
+				select {
+				case <-tx.Responses():
+					t.Fatal("returned same final twice")
+				default:
+				}
+				if refs := tx.Connection().Ref(0); refs != 1 {
+					t.Fatalf("retained connection after timeout: refs=%d", refs)
 				}
 				peer.Close()
 			})

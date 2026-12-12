@@ -7,6 +7,8 @@ import (
 )
 
 type ServerTx struct {
+	// Current TU input under fsmMu. Only an accepted transition updates the retransmission cache.
+	userResponse *Response
 	baseTx
 	acks chan *Request
 	// cancels chan *Request
@@ -125,6 +127,32 @@ func (tx *ServerTx) Respond(res *Response) error {
 	// Return the transition's result; Timer J may terminate the transaction
 	// as soon as the FSM lock is released.
 	return tx.spinFsmWithResponse(input, res)
+}
+
+// spinFsmWithResponse returns the error from this transition before another
+// FSM input can change it.
+func (tx *ServerTx) spinFsmWithResponse(in fsmInput, resp *Response) error {
+	tx.fsmMu.Lock()
+	defer tx.fsmMu.Unlock()
+	// A matched CANCEL owns the cached 487 and its retransmissions. An
+	// explicitly terminated transaction can also retain its last FSM state.
+	if tx.fsmErr == ErrTransactionCanceled || tx.fsmErr == ErrTransactionTerminated {
+		return tx.fsmErr
+	}
+	// Explicit termination closes Done before notifying observers and
+	// publishing fsmErr. Those observers can already see a closed transaction.
+	select {
+	case <-tx.done:
+		if tx.fsmErr != nil {
+			return tx.fsmErr
+		}
+		return ErrTransactionTerminated
+	default:
+	}
+	tx.userResponse = resp
+	defer func() { tx.userResponse = nil }()
+	tx.spinFsmUnsafe(in)
+	return tx.fsmErr
 }
 
 // Acks makes channel for sending acks. Channel is created on demand

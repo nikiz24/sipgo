@@ -26,8 +26,8 @@ type ClientTx struct {
 	// The remaining fields are protected by mu.
 	inviteDeliveryStop chan struct{}
 	inviteResponded    bool
-	acceptedFallback   chan *Response
-	acceptedHandoff    chan struct{}
+	finalFallback      chan *Response
+	finalHandoff       chan struct{}
 }
 
 func NewClientTx(key string, origin *Request, conn Connection, logger *slog.Logger) *ClientTx {
@@ -105,7 +105,7 @@ func (tx *ClientTx) Responses() <-chan *Response {
 	select {
 	case <-tx.done:
 		tx.mu.Lock()
-		fallback := tx.acceptedFallback
+		fallback := tx.finalFallback
 		tx.mu.Unlock()
 		if fallback != nil {
 			return fallback
@@ -117,18 +117,17 @@ func (tx *ClientTx) Responses() <-chan *Response {
 
 func (tx *ClientTx) OnRetransmission(f FnTxResponse) bool {
 	tx.mu.Lock()
-	if tx.closed {
-		tx.mu.Unlock()
-		return false
+	active := !tx.closed
+	if active {
+		tx.registerOnResponse(f)
 	}
-	tx.registerOnResponse(f)
 	pending := tx.pendingRetransmissions
 	tx.pendingRetransmissions = nil
 	tx.mu.Unlock()
 	for _, response := range pending {
 		f(response)
 	}
-	return true
+	return active
 }
 
 func (tx *ClientTx) registerOnResponse(f FnTxResponse) {
@@ -216,7 +215,7 @@ func (tx *ClientTx) Connection() Connection {
 // 	}
 // }
 
-func (tx *ClientTx) ack() {
+func (tx *ClientTx) ack() error {
 	resp := tx.fsmResp
 	if resp == nil {
 		panic("Response in ack should not be nil")
@@ -239,9 +238,9 @@ func (tx *ClientTx) ack() {
 			slog.String("invite_response", resp.Short()),
 			slog.String("cancel_request", ack.Short()),
 		)
-		err := wrapTransportError(err)
-		go tx.spinFsmWithError(client_input_transport_err, err)
+		return wrapTransportError(err)
 	}
+	return nil
 }
 
 func (tx *ClientTx) resend() {
@@ -272,13 +271,15 @@ func (tx *ClientTx) delete(err error) bool {
 	if tx.inviteDeliveryStop != nil {
 		close(tx.inviteDeliveryStop)
 	}
-	if tx.acceptedHandoff != nil {
+	if tx.finalHandoff != nil {
 		// The handoff publishes an unclaimed first final before Done is visible.
 		// It requires neither transaction lock while the TU is unavailable.
-		<-tx.acceptedHandoff
+		<-tx.finalHandoff
 	}
 	close(tx.done)
-	tx.pendingRetransmissions = nil
+	// A slow TU may install its ACK handler after Timer M. It still owns
+	// any responses that arrived while the transaction was Accepted.
+	tx.onRetransmission = nil
 	if tx.timer_m != nil {
 		tx.timer_m.Stop()
 		tx.timer_m = nil
