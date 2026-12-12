@@ -26,6 +26,7 @@ type ClientTx struct {
 	// The remaining fields are protected by mu.
 	inviteDeliveryStop chan struct{}
 	inviteResponded    bool
+	acceptedFallback   chan *Response
 	acceptedHandoff    chan struct{}
 }
 
@@ -34,13 +35,8 @@ func NewClientTx(key string, origin *Request, conn Connection, logger *slog.Logg
 	tx.key = key
 	// tx.conn = tpl
 	tx.conn = conn
-	// A single INVITE response can remain available after Timer M, including
-	// to callers already selecting on the original response channel.
-	capacity := 0
-	if origin.IsInvite() {
-		capacity = 1
-	}
-	tx.responses = make(chan *Response, capacity)
+	// Complete the live response handoff before starting the final response timer.
+	tx.responses = make(chan *Response)
 	tx.done = make(chan struct{})
 	tx.log = logger
 
@@ -106,6 +102,16 @@ func (tx *ClientTx) initFSM() {
 }
 
 func (tx *ClientTx) Responses() <-chan *Response {
+	select {
+	case <-tx.done:
+		tx.mu.Lock()
+		fallback := tx.acceptedFallback
+		tx.mu.Unlock()
+		if fallback != nil {
+			return fallback
+		}
+	default:
+	}
 	return tx.responses
 }
 

@@ -142,7 +142,8 @@ func ServerTransactionContext(tx ServerTransaction) context.Context {
 
 type ClientTransaction interface {
 	Transaction
-	// Responses returns channel with all responses for transaction
+	// Responses delivers transaction responses. After Done closes, call Responses
+	// again to check for a first INVITE 2xx retained when Timer M expired.
 	Responses() <-chan *Response
 
 	// Register response retransmission hook.
