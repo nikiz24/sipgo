@@ -66,6 +66,75 @@ func TestServerTransactionFSM(t *testing.T) {
 
 }
 
+func TestServerTransactionLateResponse(t *testing.T) {
+	newInvite := func(t *testing.T) (*ServerTx, *Request, *bytes.Buffer) {
+		t.Helper()
+		req, _, _ := testCreateInvite(t, "sip:127.0.0.99:5060", "UDP", "127.0.0.2:5060")
+		wire := new(bytes.Buffer)
+		conn := &UDPConnection{PacketConn: &fakes.UDPConn{
+			Writers: map[string]io.Writer{"127.0.0.2:5060": wire},
+		}}
+		conn.Ref(2)
+		tx := NewServerTx("invite", req, conn, slog.Default())
+		require.NoError(t, tx.Init())
+		t.Cleanup(tx.Terminate)
+		tx.timer_g_time = time.Hour
+		require.NoError(t, tx.Respond(NewResponseFromRequest(req, StatusTrying, "Trying", nil)))
+		wire.Reset()
+		return tx, req, wire
+	}
+	t.Run("cancel between status check and response", func(t *testing.T) {
+		tx, req, wire := newInvite(t)
+		require.NoError(t, tx.Err())
+		cancel := req.Clone()
+		cancel.Method, cancel.CSeq().MethodName = CANCEL, CANCEL
+		require.NoError(t, tx.Receive(cancel))
+		first := wire.String()
+		require.Contains(t, first, "SIP/2.0 487 Request Terminated")
+		for _, code := range []int{180, 200, 486} {
+			wire.Reset()
+			require.ErrorIs(t, tx.Respond(NewResponseFromRequest(req, code, "Late", nil)), ErrTransactionCanceled)
+			require.Empty(t, wire.String())
+			require.NoError(t, tx.Receive(req)) // UDP retransmission must replay the original 487 and its To tag.
+			require.Equal(t, first, wire.String())
+		}
+		wire.Reset()
+		// Timer G rearms itself. Read the emitted datagram under the FSM lock
+		// before a second timer event can append another retransmission.
+		tx.fsmMu.Lock()
+		tx.spinFsmUnsafe(server_input_timer_g)
+		retransmission := wire.String()
+		tx.fsmMu.Unlock()
+		require.Equal(t, first, retransmission)
+	})
+	t.Run("terminated accepted transaction does not write", func(t *testing.T) {
+		tx, req, wire := newInvite(t)
+		require.NoError(t, tx.Respond(NewResponseFromRequest(req, StatusOK, "OK", nil)))
+		wire.Reset()
+		// Hold the explicit termination notification open while an independent
+		// caller observes Done and attempts a final response.
+		responded := make(chan struct{})
+		require.True(t, tx.OnTerminate(func(_ string, _ error) {
+			select {
+			case <-responded:
+			case <-time.After(time.Second):
+				t.Error("response blocked during termination notification")
+			}
+		}))
+		result := make(chan error, 1)
+		go func() {
+			<-tx.Done()
+			result <- tx.Respond(NewResponseFromRequest(req, StatusOK, "Closing", nil))
+			close(responded)
+		}()
+		tx.Terminate()
+		require.ErrorIs(t, <-result, ErrTransactionTerminated)
+		require.Empty(t, wire.String())
+		require.ErrorIs(t, tx.Respond(NewResponseFromRequest(req, StatusOK, "Late", nil)), ErrTransactionTerminated)
+		require.Empty(t, wire.String())
+	})
+}
+
 func TestServerTransactionNonInviteFSM(t *testing.T) {
 	// SetTimers(1*time.Millisecond, 1*time.Millisecond, 1*time.Millisecond)
 

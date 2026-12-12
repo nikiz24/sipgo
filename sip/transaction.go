@@ -258,11 +258,25 @@ func (tx *baseTx) spinFsm(in fsmInput) {
 // FSM input can change it.
 func (tx *baseTx) spinFsmWithResponse(in fsmInput, resp *Response) error {
 	tx.fsmMu.Lock()
+	defer tx.fsmMu.Unlock()
+	// A matched CANCEL owns the cached 487 and its retransmissions. An
+	// explicitly terminated transaction can also retain its last FSM state.
+	if tx.fsmErr == ErrTransactionCanceled || tx.fsmErr == ErrTransactionTerminated {
+		return tx.fsmErr
+	}
+	// Explicit termination closes Done before notifying observers and
+	// publishing fsmErr. Those observers can already see a closed transaction.
+	select {
+	case <-tx.done:
+		if tx.fsmErr != nil {
+			return tx.fsmErr
+		}
+		return ErrTransactionTerminated
+	default:
+	}
 	tx.fsmResp = resp
 	tx.spinFsmUnsafe(in)
-	err := tx.fsmErr
-	tx.fsmMu.Unlock()
-	return err
+	return tx.fsmErr
 }
 
 func (tx *baseTx) spinFsmWithRequest(in fsmInput, req *Request) {
