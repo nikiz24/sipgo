@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,6 +78,48 @@ func TestClientFixedLocalAddressDoesNotMisroute(t *testing.T) {
 			if err == nil {
 				require.Equal(t, second.Addr().String(), conn.(*TCPConnection).RemoteAddr().String())
 			}
+		})
+	}
+}
+
+func TestClientLocalIPWithEphemeralPort(t *testing.T) {
+	for _, mode := range []string{"preferred", "pooled", "direct transport"} {
+		t.Run(mode, func(t *testing.T) {
+			layer := NewTransportLayer(nil, NewParser(), nil, WithTransportLayerConnectionReuse(mode != "preferred"))
+			defer layer.Close()
+			conn := poolTestConnection()
+			conn.owner = layer.tcp
+			peer := conn.RemoteAddr().(*net.TCPAddr)
+			layer.tcp.pool.Add(peer.String(), conn)
+			var dialed *net.TCPAddr
+			layer.tcp.DialerCreate = func(local net.Addr) net.Dialer {
+				dialed = local.(*net.TCPAddr)
+				return net.Dialer{Deadline: time.Now().Add(-time.Second)}
+			}
+			get := func(ip string) (Connection, error) {
+				local := Addr{IP: net.ParseIP(ip)}
+				if mode == "direct transport" {
+					return layer.tcp.CreateConnection(context.Background(), local, Addr{IP: peer.IP, Port: peer.Port}, func(Message) {})
+				}
+				req := NewRequest(BYE, Uri{Host: peer.IP.String(), Port: peer.Port})
+				req.AppendHeader(&ViaHeader{Transport: "TCP", Host: ip})
+				req.SetTransport("TCP")
+				req.Laddr = local
+				if mode == "preferred" {
+					req.PreferTCPConnection(conn)
+				}
+				return layer.ClientRequestConnection(context.Background(), req)
+			}
+			got, err := get("127.0.0.1")
+			require.NoError(t, err)
+			require.Same(t, conn, got)
+			_, err = got.TryClose()
+			require.NoError(t, err)
+			got, err = get("127.0.0.3")
+			require.Nil(t, got)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.NotNil(t, dialed)
+			require.Equal(t, "127.0.0.3:0", dialed.String())
 		})
 	}
 }
@@ -304,50 +347,62 @@ func TestTransportLayerClientConnectionReuse(t *testing.T) {
 		require.NotSame(t, conn, conn3)
 	})
 
-	testParallel := func(t *testing.T, transport string) {
-		req := NewRequest(OPTIONS, Uri{Host: "localhost", Port: 5066})
-		req.AppendHeader(&ViaHeader{Host: "127.0.0.1", Port: 0})
+	testParallel := func(t *testing.T, transport string, port int) {
+		req := NewRequest(OPTIONS, Uri{Host: "127.0.0.1", Port: port})
+		req.AppendHeader(&ViaHeader{Host: "127.0.0.1"})
 		req.SetTransport(transport)
-		connections := sync.Map{}
-		wg := sync.WaitGroup{}
-
-		for i := range 10 {
+		var connections [10]Connection
+		var errs [10]error
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := range connections {
 			wg.Add(1)
-			go func(req *Request) {
+			go func(r *Request) {
 				defer wg.Done()
-				conn, err := tp.ClientRequestConnection(context.TODO(), req)
-				t.Log("Created connect", conn.LocalAddr().String())
-				require.NoError(t, err)
-				connections.Store(i, conn)
+				<-start
+				connections[i], errs[i] = tp.ClientRequestConnection(context.Background(), r)
 			}(req.Clone())
 		}
-
+		close(start)
 		wg.Wait()
-		connFirst, _ := connections.Load(0)
-		connections.Range(func(key, value any) bool {
-			assert.Equal(t, connFirst, value)
-			assert.Equal(t, connFirst.(Connection), value.(Connection))
-			return true
-		})
+		for i, conn := range connections {
+			if conn != nil {
+				defer conn.TryClose()
+			}
+			require.NoError(t, errs[i])
+			require.Same(t, connections[0], conn)
+		}
 	}
 
 	t.Run("ParallelUDP", func(t *testing.T) {
-		testParallel(t, "UDP")
+		testParallel(t, "UDP", 5066)
 	})
 	t.Run("ParallelTCP", func(t *testing.T) {
-		l, err := net.Listen("tcp4", "127.0.0.1:5066")
+		l, err := net.Listen("tcp4", "127.0.0.1:0")
 		require.NoError(t, err)
-		defer l.Close()
+		done := make(chan struct{})
 		go func() {
+			defer close(done)
 			for {
 				conn, err := l.Accept()
 				if err != nil {
-					break
+					return
 				}
-				go func() { conn.Read([]byte{}) }()
+				defer conn.Close() // Keep the peer alive until all borrowers have finished.
 			}
 		}()
-		testParallel(t, "TCP")
+		defer func() {
+			_ = l.Close()
+			<-done
+		}()
+		var dials atomic.Int32
+		dialer := tp.tcp.DialerCreate
+		tp.tcp.DialerCreate = func(local net.Addr) net.Dialer {
+			dials.Add(1)
+			return dialer(local)
+		}
+		testParallel(t, "TCP", l.Addr().(*net.TCPAddr).Port)
+		require.EqualValues(t, 1, dials.Load())
 	})
 
 }

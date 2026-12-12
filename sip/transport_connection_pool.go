@@ -22,7 +22,7 @@ type Connection interface {
 	Close() error
 }
 
-// writeAbortState lets the pool skip streams retired after a failed write.
+// writeAbortState lets the pool skip closed sockets and streams with a failed write.
 type writeAbortState interface {
 	isWriteAborted() bool
 }
@@ -51,9 +51,11 @@ type ConnectionPool struct {
 }
 
 type connectionDial struct {
-	done chan struct{}
-	conn Connection
-	err  error
+	done          chan struct{}
+	conn          Connection
+	err           error
+	waiters       int
+	ownerCanceled bool
 }
 
 // TCPConnectionID reports the physical connection currently pooled for a peer
@@ -89,7 +91,8 @@ func (p *ConnectionPool) TCPWritePressure(addr string, slowSince time.Time) (wri
 
 // The owner dials inline with its own context. Other callers wait for its
 // result or leave immediately when their own context ends. A surviving caller
-// can start a fresh dial if the owner's context expired.
+// can start a fresh dial if the owner's context expired. A successful dial
+// transfers one owned reference to each caller, including the owner.
 func (p *ConnectionPool) dialOnce(ctx context.Context, key string, dial func() (Connection, error)) (Connection, error) {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -106,19 +109,36 @@ func (p *ConnectionPool) dialOnce(ctx context.Context, key string, dial func() (
 			p.mu.Unlock()
 			defer func() {
 				p.mu.Lock()
+				// Give each joined waiter its own reference before the owner can release its own.
+				if flight.conn != nil && flight.waiters > 0 {
+					flight.conn.Ref(flight.waiters)
+				}
 				delete(p.flights, key)
 				close(flight.done)
 				p.mu.Unlock()
 			}()
 			flight.conn, flight.err = dial()
+			if cause := ctx.Err(); cause != nil {
+				flight.ownerCanceled = errors.Is(flight.err, cause)
+			}
 			return flight.conn, flight.err
 		}
+		flight.waiters++
 		p.mu.Unlock()
 		select {
 		case <-ctx.Done():
+			p.mu.Lock()
+			published := p.flights[key] != flight
+			if !published {
+				flight.waiters--
+			}
+			p.mu.Unlock()
+			if published && flight.conn != nil {
+				_, _ = flight.conn.TryClose()
+			}
 			return nil, ctx.Err()
 		case <-flight.done:
-			if errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded) {
+			if flight.ownerCanceled {
 				continue
 			}
 			return flight.conn, flight.err
@@ -141,53 +161,60 @@ func (p *ConnectionPool) addSingleflight(ctx context.Context, raddr Addr, laddr 
 
 	if laddr.Port > 0 || reuse {
 		laddrStr := laddr.String()
-		reuseOrDial := func() (Connection, error) {
-			key := a
-			if reuseByLocalAddr && laddr.Port > 0 {
-				key = laddrStr
+		key := a
+		if reuseByLocalAddr && laddr.Port > 0 {
+			key = laddrStr
+		}
+		lookup := func() Connection {
+			c := p.getUnref(key)
+			if c != nil && matchesLocalAddr(c, laddr) && tryBorrowConnection(c) {
+				return c
 			}
-			if c := p.getUnref(key); c != nil && (laddr.IP == nil || laddr.Port == 0 || c.LocalAddr().String() == laddrStr) {
+			return nil
+		}
+		reuseOrDial := func() (Connection, error) {
+			if c := lookup(); c != nil {
 				return c, nil
 			}
-
 			c, err := do()
 			if err != nil {
 				return nil, err
 			}
-			// Decrease reference as it will be increased after
-			// Singleflight will return cached so we need todo this
-			c.Ref(-1)
-
 			p.mu.Lock()
-			defer p.mu.Unlock()
-
 			p.m[a] = c
 			if reuseByLocalAddr {
 				p.m[c.LocalAddr().String()] = c
 			}
+			p.mu.Unlock()
 			return c, nil
 		}
-		// A shared result can retire while callers are acquiring their
-		// references. Retry acquisition once through the same singleflight key.
 		for range poolBorrowAttempts {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			c, err := p.dialOnce(ctx, laddrStr+a, reuseOrDial)
-			if err != nil {
-				return nil, err
+			c := lookup()
+			if c == nil {
+				var err error
+				c, err = p.dialOnce(ctx, laddrStr+a, reuseOrDial)
+				if err != nil {
+					return nil, err
+				}
 			}
 			if err := ctx.Err(); err != nil {
+				_, _ = c.TryClose()
 				return nil, err
 			}
-			if tryBorrowConnection(c) {
+			if canBorrowConnection(c) {
 				return c, nil
 			}
+			_, _ = c.TryClose()
 		}
 		return nil, net.ErrClosed
 	}
 
-	// There is nothing here to block
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c, err := do()
 	if err != nil {
 		return nil, err
@@ -202,6 +229,10 @@ func (p *ConnectionPool) addSingleflight(ctx context.Context, raddr Addr, laddr 
 		p.m[c.LocalAddr().String()] = c
 	}
 	p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		_, _ = c.TryClose()
+		return nil, err
+	}
 	return c, nil
 }
 
@@ -234,12 +265,42 @@ func (p *ConnectionPool) Get(a string) Connection {
 
 func tryBorrowConnection(c Connection) bool {
 	c.Ref(1)
-	tcp, plain := c.(*TCPConnection)
-	if connectionWriteAborted(c) || (plain && tcp.retiring.Load()) {
+	if !canBorrowConnection(c) {
 		_, _ = c.TryClose()
 		return false
 	}
 	return true
+}
+
+func canBorrowConnection(c Connection) bool {
+	tcp, plain := c.(*TCPConnection)
+	return !connectionWriteAborted(c) && (!plain || !tcp.retiring.Load())
+}
+
+// A zero port permits any source port. An explicit source IP still selects the interface.
+func matchesLocalAddr(c Connection, requested Addr) bool {
+	if requested.IP == nil && requested.Hostname != "" {
+		return false
+	}
+	if requested.IP == nil && requested.Port == 0 {
+		return true
+	}
+	var ip net.IP
+	var port int
+	switch local := c.LocalAddr().(type) {
+	case *net.TCPAddr:
+		ip, port = local.IP, local.Port
+	case *net.UDPAddr:
+		ip, port = local.IP, local.Port
+	default:
+		host, p, err := ParseAddr(local.String())
+		if err != nil {
+			return false
+		}
+		ip, port = net.ParseIP(host), p
+	}
+	return (requested.IP == nil || requested.IP.IsUnspecified() || requested.IP.Equal(ip)) &&
+		(requested.Port == 0 || requested.Port == port)
 }
 
 func connectionWriteAborted(c Connection) bool {

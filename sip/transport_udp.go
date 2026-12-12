@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -250,20 +251,11 @@ type UDPConnection struct {
 
 	mu       sync.RWMutex
 	refcount int
+	closed   atomic.Bool
 }
 
-func (c *UDPConnection) close() error {
-	c.mu.Lock()
-	c.refcount = 0
-	c.mu.Unlock()
-
-	if c.Listener {
-		// In case this UDP created as listener from Serve. Avoid double closing.
-		// Closing is done by read connection and it will return already error
-		return nil
-	}
-	DefaultLogger().Debug("UDP reference doing hard close", "ip", c.LocalAddr().String(), "ref", 0)
-	return c.PacketConn.Close()
+func (c *UDPConnection) isWriteAborted() bool {
+	return c.closed.Load()
 }
 
 func (c *UDPConnection) LocalAddr() net.Addr {
@@ -279,13 +271,30 @@ func (c *UDPConnection) Ref(i int) int {
 }
 
 func (c *UDPConnection) Close() error {
-	return c.close()
+	c.mu.Lock()
+	c.refcount = 0
+	// Serve borrows its listener from the caller, who owns the socket lifetime.
+	closeSocket := !c.Listener && !c.closed.Swap(true)
+	c.mu.Unlock()
+	if closeSocket {
+		DefaultLogger().Debug("UDP reference doing hard close", "ip", c.LocalAddr().String(), "ref", 0)
+		return c.PacketConn.Close()
+	}
+	if !c.Listener {
+		return net.ErrClosed
+	}
+	return nil
 }
 
 func (c *UDPConnection) TryClose() (int, error) {
 	c.mu.Lock()
+	if c.refcount == 0 && c.closed.Load() {
+		c.mu.Unlock()
+		return 0, nil
+	}
 	c.refcount--
 	ref := c.refcount
+	closeSocket := ref == 0 && !c.Listener && !c.closed.Swap(true)
 	c.mu.Unlock()
 
 	if c.Listener {
@@ -303,7 +312,10 @@ func (c *UDPConnection) TryClose() (int, error) {
 		return 0, nil
 	}
 
-	return ref, c.close()
+	if closeSocket {
+		return ref, c.PacketConn.Close()
+	}
+	return ref, nil
 }
 
 func (c *UDPConnection) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
@@ -320,6 +332,14 @@ func (c *UDPConnection) WriteTo(b []byte, addr net.Addr) (int, error) {
 }
 
 func (c *UDPConnection) writeToContext(ctx context.Context, b []byte, addr net.Addr) (n int, err error) {
+	n, err = c.writeDatagram(ctx, b, addr)
+	if SIPDebug && err == nil {
+		logSIPWrite("UDP", c.PacketConn.LocalAddr().String(), addr.String(), b[:n])
+	}
+	return n, err
+}
+
+func (c *UDPConnection) writeDatagram(ctx context.Context, b []byte, addr net.Addr) (n int, err error) {
 	if err := c.writeMu.acquire(ctx); err != nil {
 		return 0, requestWriteError(false, err)
 	}
@@ -329,13 +349,9 @@ func (c *UDPConnection) writeToContext(ctx context.Context, b []byte, addr net.A
 		return 0, requestWriteError(false, err)
 	}
 	defer cleanup()
-	// Some debug hook. TODO move to proper way
 	n, err = c.PacketConn.WriteTo(b, addr)
-	if SIPDebug && err == nil {
-		logSIPWrite("UDP", c.PacketConn.LocalAddr().String(), addr.String(), b[:n])
-	}
 	if err != nil {
-		err = requestWriteError(n > 0, err)
+		err = requestWriteError(n > 0, socketWriteCause(ctx, err))
 	}
 	return n, err
 }

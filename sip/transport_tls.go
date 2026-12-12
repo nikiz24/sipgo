@@ -45,12 +45,9 @@ func (t *TransportTLS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 			hostname = raddr.IP.String()
 		}
 
-		var tladdr *net.TCPAddr = nil
-		if laddr.IP != nil {
-			tladdr = &net.TCPAddr{
-				IP:   laddr.IP,
-				Port: laddr.Port,
-			}
+		tladdr, err := laddr.tcpLocalAddr()
+		if err != nil {
+			return nil, err
 		}
 
 		traddr := &net.TCPAddr{

@@ -67,6 +67,26 @@ func requestWriteError(uncertain bool, cause error) error {
 	return &requestWriteFailure{cause: cause, marker: marker}
 }
 
+// A context interrupts an active write through the socket deadline. Keep the
+// socket error so callers can inspect both the transport and context causes.
+func socketWriteCause(ctx context.Context, err error) error {
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		return err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		cause := context.Cause(ctx)
+		if cause != nil && cause != ctxErr {
+			return errors.Join(err, ctxErr, cause)
+		}
+		return errors.Join(err, ctxErr)
+	}
+	// A socket deadline and the context timer can expire in either order.
+	if limit, ok := ctx.Deadline(); ok && !time.Now().Before(limit) {
+		return errors.Join(err, context.DeadlineExceeded)
+	}
+	return err
+}
+
 // Every writer on a socket uses this gate, including protocol control frames.
 // A canceled caller can leave the queue while another write is still blocked.
 type socketWriteGate struct {

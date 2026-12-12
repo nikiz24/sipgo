@@ -2,6 +2,7 @@ package sipgo
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -86,6 +87,62 @@ func TestClientRequestBuild(t *testing.T) {
 
 	clen := req.ContentLength()
 	assert.Equal(t, "0", clen.Value())
+}
+
+func TestClientConnectionAddrPortOnly(t *testing.T) {
+	clientTLS := testClientTlsConfig(t)
+	clientTLS.ServerName = "127.1.1.100"
+	serverTLS := testServerTlsConfig(t)
+	for _, network := range []string{"TCP", "TLS", "WS", "WSS"} {
+		t.Run(network, func(t *testing.T) {
+			peer := sip.NewTransportLayer(net.DefaultResolver, sip.NewParser(), nil)
+			defer peer.Close()
+			received := make(chan string, 1)
+			peer.OnMessage(func(m sip.Message) { received <- m.Source() })
+			l, err := net.Listen("tcp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			dest := l.Addr().(*net.TCPAddr)
+			serve := peer.ServeTCP
+			switch network {
+			case "TLS":
+				l, serve = tls.NewListener(l, serverTLS), peer.ServeTLS
+			case "WS":
+				serve = peer.ServeWS
+			case "WSS":
+				l, serve = tls.NewListener(l, serverTLS), peer.ServeWSS
+			}
+			done := make(chan error, 1)
+			go func() { done <- serve(l) }()
+			defer func() { _ = l.Close(); require.ErrorIs(t, <-done, net.ErrClosed) }()
+			source, err := net.Listen("tcp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			port := source.Addr().(*net.TCPAddr).Port
+			require.NoError(t, source.Close())
+
+			ua, err := NewUA(WithUserAgenTLSConfig(clientTLS))
+			require.NoError(t, err)
+			defer ua.Close()
+			client, err := NewClient(ua, WithClientConnectionAddr(fmt.Sprintf(":%d", port)))
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			req := sip.NewRequest(sip.OPTIONS, sip.Uri{Host: dest.IP.String(), Port: dest.Port})
+			req.SetTransport(network)
+			req.Laddr.IP = net.ParseIP("192.0.2.1")
+			require.NoError(t, client.WriteRequestContext(ctx, req))
+			select {
+			case addr := <-received:
+				require.Equal(t, fmt.Sprintf("127.0.0.1:%d", port), addr)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		})
+	}
+	client, err := NewClient(nil, WithClientConnectionAddr("localhost:5060"))
+	require.NoError(t, err)
+	require.True(t, client.connAddr.IP.IsLoopback())
+	_, err = NewClient(nil, WithClientConnectionAddr("invalid host:5060"))
+	require.Error(t, err)
 }
 
 func TestClientPreparedRequestRepairsEmptyBodyContentLength(t *testing.T) {
@@ -276,10 +333,6 @@ func testCreateOptions(recipient sip.Uri, transport string) *sip.Request {
 }
 
 func TestClientNonInviteRetransmitsAfterTrying(t *testing.T) {
-	t1, t2, t4 := sip.T1, sip.T2, sip.T4
-	sip.SetTimers(50*time.Millisecond, 200*time.Millisecond, time.Second)
-	t.Cleanup(func() { sip.SetTimers(t1, t2, t4) })
-
 	ua, err := NewUA()
 	require.NoError(t, err)
 	defer ua.Close()
@@ -292,8 +345,8 @@ func TestClientNonInviteRetransmitsAfterTrying(t *testing.T) {
 			defer close(done)
 			// Wait until Timer E reaches T2 before sending 100 Trying (RFC 4320).
 			if !assert.Eventually(t, func() bool {
-				return len(w.Requests()) >= 3
-			}, time.Second, time.Millisecond) {
+				return len(w.Requests()) >= 4
+			}, 2*sip.T2, 10*time.Millisecond) {
 				return
 			}
 			w.Receive(sip.NewResponseFromRequest(req, sip.StatusTrying, "Trying", nil))
@@ -304,7 +357,7 @@ func TestClientNonInviteRetransmitsAfterTrying(t *testing.T) {
 			before := len(w.Requests())
 			if !assert.Eventually(t, func() bool {
 				return len(w.Requests()) > before
-			}, time.Second, time.Millisecond) {
+			}, 2*sip.T2, 10*time.Millisecond) {
 				return
 			}
 			requests := w.Requests()
@@ -312,7 +365,7 @@ func TestClientNonInviteRetransmitsAfterTrying(t *testing.T) {
 			w.Receive(sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil))
 		},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*sip.T2)
 	defer cancel()
 	req := testCreateOptions(sip.Uri{Host: "localhost", Port: 5060}, "UDP")
 	res, err := client.Do(ctx, req)

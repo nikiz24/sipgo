@@ -3,7 +3,9 @@ package sip
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
+	"slices"
 	"strconv"
 )
 
@@ -93,12 +95,20 @@ func (a *Addr) String() string {
 }
 
 func (a *Addr) Copy(d *Addr) {
-	d.Hostname = a.Hostname
-	d.Port = a.Port
-	if a.IP != nil {
-		d.IP = make(net.IP, len(a.IP))
-		copy(d.IP, a.IP)
+	*d = *a
+	d.IP = slices.Clone(a.IP)
+}
+
+func (a Addr) tcpLocalAddr() (net.Addr, error) {
+	if a.IP == nil {
+		if a.Hostname != "" {
+			return nil, fmt.Errorf("unresolved local bind host %q", a.Hostname)
+		}
+		if a.Port == 0 {
+			return nil, nil
+		}
 	}
+	return &net.TCPAddr{IP: a.IP, Port: a.Port, Zone: a.Zone}, nil
 }
 
 func (a *Addr) parseAddr(addr string) error {

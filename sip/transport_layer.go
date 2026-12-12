@@ -501,13 +501,13 @@ func (l *TransportLayer) ClientRequestConnection(ctx context.Context, req *Reque
 	fixedLocalAddr := laddr.IP != nil && laddr.Port > 0
 	if preferred := req.preferredTCP; network == "tcp" && preferred != nil &&
 		preferred.owner == l.tcp && preferred.RemoteAddr().String() == raddr.String() &&
-		(!fixedLocalAddr || preferred.LocalAddr().String() == laddr.String()) && preferred.PinTCPDialog() {
+		matchesLocalAddr(preferred, laddr) && preferred.PinTCPDialog() {
 		c = preferred
 	} else if fixedLocalAddr && network == "udp" {
 		c = transport.GetConnection(laddr.String())
 	} else if fixedLocalAddr || l.connectionReuse {
 		c = transport.GetConnection(raddr.String())
-		if c != nil && fixedLocalAddr && c.LocalAddr().String() != laddr.String() {
+		if c != nil && !matchesLocalAddr(c, laddr) {
 			c.TryClose()
 			c = nil
 		}

@@ -201,6 +201,8 @@ func TestTCPZeroByteWriteTimeoutAbortsUnknownConnection(t *testing.T) {
 		t.Fatalf("first write wrote %d bytes, want zero", n)
 	}
 	requireDeadlineExceeded(t, err)
+	require.ErrorIs(t, err, ErrRequestWriteUncertain, "opaque streams can hide TLS record writes")
+	require.NotErrorIs(t, err, ErrRequestNotWritten)
 	if _, err := conn.Write([]byte("\r\n")); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("write after zero-byte timeout: %v, want closed connection", err)
 	}

@@ -3,7 +3,6 @@ package sip
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -119,12 +118,9 @@ func (t *TransportTCP) CreateConnection(ctx context.Context, laddr Addr, raddr A
 	// }
 	// We do singleflight if laddr is required or connection reuse
 	conn, err := t.pool.addSingleflight(ctx, raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
-		var tladdr *net.TCPAddr = nil
-		if laddr.IP != nil {
-			tladdr = &net.TCPAddr{
-				IP:   laddr.IP,
-				Port: laddr.Port,
-			}
+		tladdr, err := laddr.tcpLocalAddr()
+		if err != nil {
+			return nil, err
 		}
 
 		traddr := &net.TCPAddr{
@@ -382,6 +378,8 @@ func (c *TCPConnection) TryClose() (int, error) {
 	}
 	c.refcount--
 	ref := c.refcount
+	// Publish terminal state before another pool borrower can take a reference.
+	closeSocket := ref == 0 && !c.writeAborted.Swap(true)
 	c.scheduleRetiredCloseLocked()
 	c.mu.Unlock()
 	logger := DefaultLogger()
@@ -404,10 +402,10 @@ func (c *TCPConnection) TryClose() (int, error) {
 		local, remote := c.socketAddresses()
 		logger.Debug("TCP closing", "ip", local, "dst", remote, "ref", ref)
 	}
-	if c.isWriteAborted() {
-		return ref, nil
+	if closeSocket {
+		return ref, c.Conn.Close()
 	}
-	return ref, c.Conn.Close()
+	return ref, nil
 }
 
 func (c *TCPConnection) Read(b []byte) (n int, err error) {
@@ -511,14 +509,15 @@ func (c *TCPConnection) writeSocketContext(ctx context.Context, b []byte, deadli
 	if err != nil {
 		// Only a known plaintext socket can safely reuse a timed-out write
 		// that made no progress. TLS may have written part of a record.
-		if _, plainTCP := c.Conn.(*net.TCPConn); plainTCP && n == 0 && errors.Is(err, os.ErrDeadlineExceeded) {
+		_, plainTCP := c.Conn.(*net.TCPConn)
+		err = socketWriteCause(ctx, err)
+		if plainTCP && n == 0 && errors.Is(err, os.ErrDeadlineExceeded) {
 			return n, requestWriteError(false, err)
 		}
 		// A failed write can leave an incomplete SIP message in the stream.
 		c.writeAborted.Store(true)
 		abortStreamWrite(c.Conn)
-		_, secure := c.Conn.(*tls.Conn)
-		err = requestWriteError(n > 0 || secure, err)
+		err = requestWriteError(n > 0 || !plainTCP, err)
 	}
 	return n, err
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -76,17 +77,23 @@ func TestTransactionPartialStreamWriteIsUncertain(t *testing.T) {
 	defer b.Close()
 	c := &TCPConnection{Conn: a}
 	tx := NewClientTx("partial", NewRequest(INVITE, Uri{Scheme: "sip", Host: "example.org"}), c, slog.Default())
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
 	result := make(chan error, 1)
 	go func() { result <- tx.InitContext(ctx) }()
 	var prefix [4]byte
 	if _, err := io.ReadFull(b, prefix[:]); err != nil || !bytes.Equal(prefix[:], []byte("INVI")) {
 		t.Fatalf("prefix=%q err=%v", prefix, err)
 	}
-	cancel()
+	cause := errors.New("caller stopped the write")
+	cancel(cause)
 	select {
 	case err := <-result:
+		for _, want := range []error{cause, context.Canceled, os.ErrDeadlineExceeded} {
+			if !errors.Is(err, want) {
+				t.Errorf("partial write error %v does not preserve %v", err, want)
+			}
+		}
 		if !errors.Is(err, ErrRequestWriteUncertain) || errors.Is(err, ErrRequestNotWritten) || !c.isWriteAborted() {
 			t.Fatalf("partial=%v retired=%t", err, c.isWriteAborted())
 		}

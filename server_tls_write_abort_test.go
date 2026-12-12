@@ -1,7 +1,9 @@
 package sipgo
 
 import (
+	"context"
 	"crypto/tls"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -57,4 +59,36 @@ func TestServeTLSAbortsUnderlyingConnectionOnWriteFailure(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("TLS listener did not stop")
 	}
+}
+
+func TestWrappedTLSWriteReportsUncertainDelivery(t *testing.T) {
+	local, peer := net.Pipe()
+	defer local.Close()
+	defer peer.Close()
+	clientConfig := testClientTlsConfig(t)
+	clientConfig.ServerName = "127.1.1.100"
+	client := tls.Client(local, clientConfig)
+	serverConfig := testServerTlsConfig(t)
+	serverConfig.SessionTicketsDisabled = true
+	server := tls.Server(peer, serverConfig)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	handshake := make(chan error, 1)
+	go func() { handshake <- client.HandshakeContext(ctx) }()
+	require.NoError(t, server.HandshakeContext(ctx))
+	require.NoError(t, <-handshake)
+
+	// A listener may decorate its TLS connections to collect metrics. The
+	// wrapper hides the concrete type but cannot make its record writes atomic.
+	conn := &sip.TCPConnection{Conn: struct{ net.Conn }{client}}
+	result := make(chan error, 1)
+	go func() { result <- conn.WriteMsgContext(ctx, sip.NewRequest(sip.INVITE, sip.Uri{Host: "example.org"})) }()
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
+	var prefix [6]byte // TLS record header plus one encrypted byte.
+	_, err := io.ReadFull(peer, prefix[:])
+	require.NoError(t, err)
+	require.NoError(t, peer.Close())
+	err = <-result
+	require.ErrorIs(t, err, sip.ErrRequestWriteUncertain)
+	require.NotErrorIs(t, err, sip.ErrRequestNotWritten)
 }

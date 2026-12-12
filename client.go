@@ -68,15 +68,23 @@ func WithClientPort(port int) ClientOption {
 }
 
 // WithClientConnectionAddr forces request to send connection with this local addr.
-// This is useful when you need to act as client first and avoid creating server handle listeners.
+// Omit the host to bind the port on any local interface.
 func WithClientConnectionAddr(hostPort string) ClientOption {
 	return func(s *Client) error {
 		host, port, err := sip.ParseAddr(hostPort)
 		if err != nil {
 			return err
 		}
+		ip := net.ParseIP(host)
+		if ip == nil && host != "" {
+			addr, err := net.ResolveIPAddr("ip", host)
+			if err != nil {
+				return fmt.Errorf("resolve local bind host: %w", err)
+			}
+			ip = addr.IP
+		}
 		s.connAddr = sip.Addr{
-			IP:       net.ParseIP(host),
+			IP:       ip,
 			Port:     port,
 			Hostname: host,
 		}
@@ -442,7 +450,7 @@ func clientRequestBuildReq(c *Client, req *sip.Request) error {
 	}
 
 	// Set local addr, transport layer will check is present
-	if c.connAddr.IP != nil {
+	if c.connAddr.IP != nil || c.connAddr.Port != 0 {
 		// Doing a copy to avoid dangling ip
 		c.connAddr.Copy(&req.Laddr)
 	}

@@ -2,8 +2,11 @@ package sip
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -151,6 +154,103 @@ func TestConnectionPoolRetirementRetryIsBounded(t *testing.T) {
 	require.Len(t, dialed, 2)
 	for _, c := range dialed {
 		require.Equal(t, 1, c.Ref(0), "the reader retains its reference")
+	}
+}
+
+func TestConnectionPoolSharesDialerTimeout(t *testing.T) {
+	p := newConnectionPool()
+	ctx := context.Background()
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	dial := func() (Connection, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		d := net.Dialer{Deadline: time.Now().Add(-time.Second)}
+		_, err := d.DialContext(ctx, "tcp", "127.0.0.1:5060")
+		return nil, err
+	}
+	done := make(chan error, 2)
+	go func() { _, err := p.dialOnce(ctx, "peer", dial); done <- err }()
+	<-started
+	waiter := &waitingContext{Context: ctx, waiting: make(chan struct{})}
+	go func() { _, err := p.dialOnce(waiter, "peer", dial); done <- err }()
+	<-waiter.waiting
+	close(release)
+	require.ErrorIs(t, <-done, context.DeadlineExceeded)
+	require.ErrorIs(t, <-done, context.DeadlineExceeded)
+	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestConnectionPoolCanceledDialOwnerReleasesReference(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		reuse, waiter bool
+	}{
+		{name: "single dial"},
+		{name: "shared dial", reuse: true},
+		{name: "shared dial with waiter", reuse: true, waiter: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newConnectionPool()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			local, peer := net.Pipe()
+			defer local.Close()
+			defer peer.Close()
+			c := &TCPConnection{Conn: local, refcount: 1} // TransportIdleConnection = -1
+			remote := Addr{IP: net.IPv4(127, 0, 0, 1), Port: 5060}
+			started, proceed := make(chan struct{}), make(chan struct{})
+			owner := make(chan error, 1)
+			go func() {
+				_, err := p.addSingleflight(ctx, remote, Addr{}, tc.reuse, false, func() (Connection, error) {
+					close(started)
+					<-proceed
+					cancel()
+					return c, nil
+				})
+				owner <- err
+			}()
+			<-started
+			type result struct {
+				conn Connection
+				err  error
+			}
+			waiterResult := make(chan result, 1)
+			if tc.waiter {
+				waiter := &waitingContext{Context: context.Background(), waiting: make(chan struct{})}
+				go func() {
+					got, err := p.addSingleflight(waiter, remote, Addr{}, tc.reuse, false, func() (Connection, error) { return nil, errors.New("unexpected redial") })
+					waiterResult <- result{got, err}
+				}()
+				<-waiter.waiting
+			}
+			close(proceed)
+			require.ErrorIs(t, <-owner, context.Canceled)
+			if tc.waiter {
+				r := <-waiterResult
+				require.NoError(t, r.err)
+				require.Same(t, c, r.conn)
+				require.Equal(t, 1, c.Ref(0))
+				require.NoError(t, local.SetReadDeadline(time.Time{}))
+				_, err := r.conn.TryClose()
+				require.NoError(t, err)
+			}
+			require.Zero(t, c.Ref(0))
+			require.ErrorIs(t, local.SetReadDeadline(time.Time{}), io.ErrClosedPipe)
+			require.Nil(t, p.Get(remote.String()), "reader cleanup has not removed the closed socket yet")
+			next, other := net.Pipe()
+			defer other.Close()
+			replacement := &TCPConnection{Conn: next, refcount: 1}
+			got, err := p.addSingleflight(context.Background(), remote, Addr{}, true, false, func() (Connection, error) {
+				return replacement, nil
+			})
+			require.NoError(t, err)
+			require.Same(t, replacement, got)
+			require.NoError(t, next.SetReadDeadline(time.Time{}))
+			require.NoError(t, p.Clear())
+		})
 	}
 }
 

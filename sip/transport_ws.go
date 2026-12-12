@@ -299,12 +299,9 @@ func (t *TransportWS) GetConnection(addr string) Connection {
 
 func (t *TransportWS) CreateConnection(ctx context.Context, laddr Addr, raddr Addr, handler MessageHandler) (Connection, error) {
 	conn, err := t.pool.addSingleflight(ctx, raddr, laddr, t.connectionReuse, false, func() (Connection, error) {
-		var tladdr *net.TCPAddr = nil
-		if laddr.IP != nil {
-			tladdr = &net.TCPAddr{
-				IP:   laddr.IP,
-				Port: laddr.Port,
-			}
+		tladdr, err := laddr.tcpLocalAddr()
+		if err != nil {
+			return nil, err
 		}
 
 		traddr := &net.TCPAddr{
@@ -317,10 +314,6 @@ func (t *TransportWS) CreateConnection(ctx context.Context, laddr Addr, raddr Ad
 		log.Debug("Dialing new connection", "raddr", addr)
 
 		dialer := t.DialerCreate(tladdr)
-		// How to define local interface
-		if tladdr != nil {
-			log.Debug("Dialing with local IP is not supported on ws", "laddr", tladdr.String())
-		}
 
 		conn, _, _, err := dialer.Dial(ctx, t.DialURI(addr))
 		if err != nil {
@@ -370,8 +363,9 @@ func (c *WSConnection) Ref(i int) int {
 func (c *WSConnection) Close() error {
 	c.mu.Lock()
 	c.refcount = 0
+	alreadyClosed := c.writeAborted.Swap(true)
 	c.mu.Unlock()
-	if c.isWriteAborted() {
+	if alreadyClosed {
 		return nil
 	}
 	DefaultLogger().Debug("WS doing hard close", "ip", c.RemoteAddr().String())
@@ -386,6 +380,7 @@ func (c *WSConnection) TryClose() (int, error) {
 	}
 	c.refcount--
 	ref := c.refcount
+	closeSocket := ref == 0 && !c.writeAborted.Swap(true)
 	c.mu.Unlock()
 	DefaultLogger().Debug("WS reference decrement", "ip", c.RemoteAddr().String(), "ref", ref)
 	if ref > 0 {
@@ -397,10 +392,10 @@ func (c *WSConnection) TryClose() (int, error) {
 		return 0, nil
 	}
 	DefaultLogger().Debug("WS closing", "ip", c.RemoteAddr().String(), "ref", ref)
-	if c.isWriteAborted() {
-		return ref, nil
+	if closeSocket {
+		return ref, c.Conn.Close()
 	}
-	return ref, c.Conn.Close()
+	return ref, nil
 }
 
 func (c *WSConnection) Read(b []byte) (n int, err error) {
@@ -509,15 +504,22 @@ func (c *WSConnection) writeFrameContext(ctx context.Context, op ws.OpCode, b []
 		return 0, requestWriteError(false, net.ErrClosed)
 	}
 
-	if SIPDebug && op == ws.OpText {
-		logSIPWrite("WS", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b)
-	}
-
-	fs := ws.NewFrame(op, true, b)
+	frame := ws.NewFrame(op, true, b)
 	if c.clientSide {
-		fs = ws.MaskFrameInPlace(fs)
+		frame = ws.MaskFrameInPlace(frame)
 	}
+	n, err = c.writeFrameSocket(ctx, frame)
+	if SIPDebug && op == ws.OpText && n > 0 {
+		// Report only submitted payload bytes, in their original SIP encoding.
+		if frame.Header.Masked {
+			ws.Cipher(b[:n], frame.Header.Mask, 0)
+		}
+		logSIPWrite("WS", c.Conn.LocalAddr().String(), c.Conn.RemoteAddr().String(), b[:n])
+	}
+	return n, err
+}
 
+func (c *WSConnection) writeFrameSocket(ctx context.Context, frame ws.Frame) (n int, err error) {
 	if err := c.writeMu.acquire(ctx); err != nil {
 		return 0, requestWriteError(false, err)
 	}
@@ -535,10 +537,10 @@ func (c *WSConnection) writeFrameContext(ctx context.Context, op ws.OpCode, b []
 	}
 	defer cleanup()
 	// Keep the header separate so Write reports only bytes from the payload.
-	err = ws.WriteHeader(c.Conn, fs.Header)
+	err = ws.WriteHeader(c.Conn, frame.Header)
 	if err == nil {
-		n, err = c.Conn.Write(fs.Payload)
-		if err == nil && n != len(fs.Payload) {
+		n, err = c.Conn.Write(frame.Payload)
+		if err == nil && n != len(frame.Payload) {
 			err = io.ErrShortWrite
 		}
 	}
@@ -547,7 +549,7 @@ func (c *WSConnection) writeFrameContext(ctx context.Context, op ws.OpCode, b []
 		// releasing the write lock so the next frame cannot follow those bytes.
 		c.writeAborted.Store(true)
 		abortStreamWrite(c.Conn)
-		err = requestWriteError(true, err)
+		err = requestWriteError(true, socketWriteCause(ctx, err))
 	}
 
 	return n, err

@@ -108,6 +108,48 @@ func (c *poolCleanupPacket) Close() error {
 	return nil
 }
 
+func TestPooledWebSocketAndUDPLifetime(t *testing.T) {
+	for _, hardClose := range []bool{false, true} {
+		wsSocket := newPoolCleanupStream()
+		udpSocket, listenerSocket := &poolCleanupPacket{}, &poolCleanupPacket{}
+		for _, tc := range []struct {
+			name   string
+			conn   Connection
+			closes *int
+		}{
+			{"WS", &WSConnection{Conn: wsSocket, refcount: 1}, &wsSocket.closes},
+			{"UDP", &UDPConnection{PacketConn: udpSocket, refcount: 1}, &udpSocket.closes},
+			{"UDP listener", &UDPConnection{PacketConn: listenerSocket, Listener: true, refcount: 1}, &listenerSocket.closes},
+		} {
+			name := tc.name + "/last reference"
+			if hardClose {
+				name = tc.name + "/hard close"
+			}
+			t.Run(name, func(t *testing.T) {
+				pool := newConnectionPool()
+				pool.Add("peer", tc.conn)
+				if hardClose {
+					require.NoError(t, tc.conn.Close())
+				} else {
+					_, err := tc.conn.TryClose()
+					require.NoError(t, err)
+				}
+				if tc.name == "UDP listener" {
+					require.Same(t, tc.conn, pool.Get("peer"))
+					_, err := tc.conn.TryClose()
+					require.NoError(t, err)
+					require.Zero(t, *tc.closes)
+					return
+				}
+				require.Nil(t, pool.Get("peer"))
+				require.NoError(t, pool.CloseAndDelete(tc.conn, "peer"))
+				require.Equal(t, 1, *tc.closes)
+				require.Zero(t, tc.conn.Ref(0))
+			})
+		}
+	}
+}
+
 func TestUDPReaderCleanupPreservesSuccessor(t *testing.T) {
 	for _, listener := range []bool{false, true} {
 		for _, replace := range []bool{false, true} {

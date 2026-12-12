@@ -63,12 +63,9 @@ func (t *TransportWSS) CreateConnection(ctx context.Context, laddr Addr, raddr A
 		addr := net.JoinHostPort(hostname, strconv.Itoa(raddr.Port))
 
 		// USe default unless local address is set
-		var tladdr *net.TCPAddr = nil
-		if laddr.IP != nil {
-			tladdr = &net.TCPAddr{
-				IP:   laddr.IP,
-				Port: laddr.Port,
-			}
+		tladdr, err := laddr.tcpLocalAddr()
+		if err != nil {
+			return nil, err
 		}
 
 		traddr := &net.TCPAddr{

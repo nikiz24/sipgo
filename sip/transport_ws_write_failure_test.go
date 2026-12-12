@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/emiago/sipgo/fakes"
 	"github.com/gobwas/ws"
 	"github.com/stretchr/testify/require"
 )
@@ -120,58 +122,83 @@ func TestWSFrameTimeoutStartsAfterWriterAcquisition(t *testing.T) {
 	require.Equal(t, 2, socket.writes, "expected frame header and payload")
 }
 
-type wsDeadlineTracer struct {
-	onWrite func()
+type writeTraceFunc func(transport string, data []byte)
+
+func (f writeTraceFunc) SIPTraceRead(string, string, string, []byte) {}
+
+func (f writeTraceFunc) SIPTraceWrite(transport, _, _ string, data []byte) {
+	f(transport, data)
 }
 
-func (t wsDeadlineTracer) SIPTraceRead(string, string, string, []byte) {}
-
-func (t wsDeadlineTracer) SIPTraceWrite(string, string, string, []byte) {
-	t.onWrite()
-}
-
-func TestWSTraceRunsBeforeSocketDeadline(t *testing.T) {
-	const child = "SIPGO_TEST_WS_TRACE"
+func TestDatagramAndWebSocketWriteTrace(t *testing.T) {
+	const child = "SIPGO_TEST_WRITE_TRACE"
 	if os.Getenv(child) == "" {
-		// The trace configuration is global. Isolate it from transport goroutines
-		// that other tests may still be shutting down.
+		// Isolate the global tracer from transport readers in other tests.
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWSTraceRunsBeforeSocketDeadline$")
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDatagramAndWebSocketWriteTrace$")
 		cmd.Env = append(os.Environ(), child+"=1", "GORACE=atexit_sleep_ms=0")
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "%s", out)
 		return
 	}
 
-	local, peer := net.Pipe()
-	defer local.Close()
-	defer peer.Close()
-	probe := &activeWriteProbe{Conn: local, started: make(chan struct{})}
-	traced := false
 	SIPDebug = true
-	SIPDebugTracer(wsDeadlineTracer{onWrite: func() {
-		require.Zero(t, probe.deadlines.Load(), "socket deadline was set before tracing")
-		traced = true
-	}})
+	t.Run("UDP callback can write to the same socket", func(t *testing.T) {
+		var data bytes.Buffer
+		peer := &net.UDPAddr{Port: 5060}
+		conn := &UDPConnection{PacketConn: &fakes.UDPConn{Writers: map[string]io.Writer{peer.String(): &data}}}
+		SIPDebugTracer(writeTraceFunc(func(transport string, payload []byte) {
+			require.Equal(t, "UDP", transport)
+			if string(payload) == "first" {
+				_, err := conn.WriteTo([]byte("second"), peer)
+				require.NoError(t, err)
+			}
+		}))
+		_, err := conn.WriteTo([]byte("first"), peer)
+		require.NoError(t, err)
+		require.Equal(t, "firstsecond", data.String())
+	})
 
-	require.NoError(t, peer.SetReadDeadline(time.Now().Add(time.Second)))
-	received := make(chan ws.Frame, 1)
-	go func() {
-		frame, err := ws.ReadFrame(peer)
-		if err == nil {
-			received <- frame
-		}
-	}()
-	conn := (&TransportWS{WriteTimeout: time.Second}).newConnection(probe, 1, false)
-	_, err := conn.Write([]byte("first"))
-	require.NoError(t, err)
-	require.True(t, traced)
-	require.EqualValues(t, 1, probe.deadlines.Load())
-	select {
-	case frame := <-received:
-		require.Equal(t, "first", string(frame.Payload))
-	case <-time.After(time.Second):
-		t.Fatal("peer did not receive the frame")
-	}
+	t.Run("WS callback observes unmasked submitted bytes", func(t *testing.T) {
+		local, peer := net.Pipe()
+		defer local.Close()
+		defer peer.Close()
+		socket := &shortFrameSocket{Conn: local}
+		conn := (&TransportWS{}).newConnection(socket, 1, true)
+		var traces []string
+		SIPDebugTracer(writeTraceFunc(func(transport string, payload []byte) {
+			require.Equal(t, "WS", transport)
+			traces = append(traces, string(payload))
+			if string(payload) == "first" {
+				require.Equal(t, 2, socket.writes, "header and payload must be submitted before tracing")
+				_, err := conn.Write([]byte("second"))
+				require.NoError(t, err)
+			}
+		}))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		require.NoError(t, conn.writeMu.acquire(ctx))
+		waiter := &waitingContext{Context: ctx, waiting: make(chan struct{})}
+		done := make(chan error, 1)
+		go func() {
+			_, err := conn.writeFrameContext(waiter, ws.OpText, []byte("queued"))
+			done <- err
+		}()
+		<-waiter.waiting
+		cancel()
+		require.ErrorIs(t, <-done, ErrRequestNotWritten)
+		conn.writeMu.release()
+		require.Empty(t, traces)
+		require.Zero(t, socket.writes)
+
+		_, err := conn.Write([]byte("first"))
+		require.NoError(t, err)
+		socket.shortAt = socket.writes + 2 // Fail after part of the next frame payload.
+		n, err := conn.Write([]byte("partial"))
+		require.ErrorIs(t, err, ErrRequestWriteUncertain)
+		require.Equal(t, len("partia"), n)
+		require.Equal(t, []string{"first", "second", "partia"}, traces)
+	})
 }
