@@ -518,16 +518,16 @@ func (c *WSConnection) writeFrameContext(ctx context.Context, op ws.OpCode, b []
 		fs = ws.MaskFrameInPlace(fs)
 	}
 
-	var deadline time.Time
-	if c.writeTimeout > 0 {
-		deadline = time.Now().Add(c.writeTimeout)
-	}
 	if err := c.writeMu.acquire(ctx); err != nil {
 		return 0, requestWriteError(false, err)
 	}
 	defer c.writeMu.release()
 	if c.isWriteAborted() {
 		return 0, requestWriteError(false, net.ErrClosed)
+	}
+	var deadline time.Time
+	if c.writeTimeout > 0 {
+		deadline = time.Now().Add(c.writeTimeout)
 	}
 	cleanup, err := setRequestWriteDeadline(ctx, c.Conn, deadline)
 	if err != nil {

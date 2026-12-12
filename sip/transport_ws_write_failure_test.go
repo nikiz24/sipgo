@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"sync"
 	"testing"
 	"time"
 
@@ -82,6 +83,41 @@ func TestWSClientWritePreservesPayload(t *testing.T) {
 		require.Equal(t, len(payload), n)
 		require.Equal(t, "test", string(payload))
 	}
+}
+
+// waitingContext signals when a writer or dial waiter has entered its select.
+type waitingContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *waitingContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func TestWSFrameTimeoutStartsAfterWriterAcquisition(t *testing.T) {
+	local, peer := net.Pipe()
+	defer local.Close()
+	defer peer.Close()
+	socket := &shortFrameSocket{Conn: local}
+	const frameTimeout = 25 * time.Millisecond
+	conn := (&TransportWS{WriteTimeout: frameTimeout}).newConnection(socket, 1, false)
+	require.NoError(t, conn.writeMu.acquire(context.Background()))
+
+	ctx := &waitingContext{Context: context.Background(), waiting: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() {
+		_, err := conn.writeFrameContext(ctx, ws.OpText, []byte("queued"))
+		result <- err
+	}()
+	<-ctx.waiting
+	time.Sleep(2 * frameTimeout)
+	conn.writeMu.release()
+
+	require.NoError(t, <-result)
+	require.Equal(t, 2, socket.writes, "expected frame header and payload")
 }
 
 type wsDeadlineTracer struct {
