@@ -167,8 +167,7 @@ func TestServerTransactionNonInviteFSM(t *testing.T) {
 		err := tx.Init()
 		require.NoError(t, err)
 		t.Cleanup(tx.Terminate)
-		// Other FSM tests shorten the global timers. Keep this transaction
-		// alive until cleanup so the Completed state can be inspected.
+		// Keep the transaction alive until its Completed state is inspected.
 		tx.timer_j_time = time.Hour
 
 		err = tx.Receive(req)
@@ -221,7 +220,7 @@ func TestServerTransactionFSMInvite(t *testing.T) {
 	incoming := bytes.NewBuffer([]byte{})
 	outgoing := bytes.NewBuffer([]byte{})
 	t.Run("InviteCancel", func(t *testing.T) {
-		Timer_I = 10 * time.Millisecond
+		const timerI = 10 * time.Millisecond
 		conn := &UDPConnection{
 			PacketConn: &fakes.UDPConn{
 				Reader:  incoming,
@@ -232,6 +231,7 @@ func TestServerTransactionFSMInvite(t *testing.T) {
 		err := tx.Init()
 		require.NoError(t, err)
 
+		tx.timer_i_time = timerI
 		// We received Cancel while dealing with resposn
 		res100 := NewResponseFromRequest(req, StatusTrying, "Trying", nil)
 		require.NoError(t, tx.Respond(res100))
@@ -255,7 +255,7 @@ func TestServerTransactionFSMInvite(t *testing.T) {
 
 		require.Eventually(t, func() bool {
 			return compareFunctions(tx.currentFsmState(), tx.inviteStateTerminated) == nil
-		}, 10*Timer_I, Timer_I)
+		}, 10*timerI, timerI)
 	})
 }
 

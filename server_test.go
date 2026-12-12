@@ -114,7 +114,11 @@ func TestMain(m *testing.M) {
 }
 
 func TestUDPUAS(t *testing.T) {
-	// Set this timer so that we avoid long retransmissions
+	// Exercise automatic transaction expiry without a real 32-second wait.
+	timerJ, timerL := sip.Timer_J, sip.Timer_L
+	t.Cleanup(func() {
+		sip.Timer_J, sip.Timer_L = timerJ, timerL
+	})
 	sip.Timer_J = 10 * time.Millisecond
 	sip.Timer_L = 10 * time.Millisecond
 
